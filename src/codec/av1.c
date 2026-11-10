@@ -12,7 +12,6 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
 
 #include <linux/dma-buf.h>
 #include <linux/videodev2.h>
@@ -691,17 +690,6 @@ static void av1_grain_prepare(struct v4l2r_context *ctx)
 	codec->cur_grain = true;
 }
 
-static void av1_dmabuf_sync(const struct v4l2r_surface *surface,
-			    uint64_t flags)
-{
-	for (unsigned int i = 0; i < surface->nb_planes; i++) {
-		struct dma_buf_sync sync = { .flags = flags };
-
-		if (surface->dmabuf_fd[i] >= 0)
-			ioctl(surface->dmabuf_fd[i], DMA_BUF_IOCTL_SYNC, &sync);
-	}
-}
-
 /*
  * Luma and chroma of an NV12 or P010 surface, as image.c lays them out, and
  * the bytes of its chroma plane: the rows of the surface's height, within
@@ -859,8 +847,8 @@ static void av1_grain_run(struct v4l2r_context *ctx,
 		return;
 	}
 
-	av1_dmabuf_sync(src, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
-	av1_dmabuf_sync(dst, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+	v4l2r_surface_cpu_begin(ctx->drv, src, DMA_BUF_SYNC_READ);
+	v4l2r_surface_cpu_begin(ctx->drv, dst, DMA_BUF_SYNC_WRITE);
 
 	sample = src->info && src->info->va_fourcc == VA_FOURCC_P010 ? 2 : 1;
 	av1_grain_image(src, &in, &in_chroma);
@@ -902,8 +890,8 @@ static void av1_grain_run(struct v4l2r_context *ctx,
 			       src->plane_size[i] : dst->plane_size[i]);
 	}
 
-	av1_dmabuf_sync(dst, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
-	av1_dmabuf_sync(src, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+	v4l2r_surface_cpu_end(ctx->drv, dst, DMA_BUF_SYNC_WRITE);
+	v4l2r_surface_cpu_end(ctx->drv, src, DMA_BUF_SYNC_READ);
 
 	dst->status = VASurfaceReady;
 
