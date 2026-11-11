@@ -818,12 +818,14 @@ static void av1_grain_run(struct v4l2r_context *ctx,
 	struct av1_grain_image in, out;
 	size_t in_chroma, out_chroma;
 	unsigned int w = job->width, h = job->height, sample;
-	uint64_t t0 = v4l2r_now_ns();
+	uint64_t t0 = v4l2r_now_ns(), t[7];
 	const char *how = "grain";
 	static bool warned;
+	bool cached;
 
 	/* What dst holds now is replaced: write first what is read from it. */
 	av1_grain_release(ctx, dst);
+	t[0] = v4l2r_now_ns();
 
 	if (!src || src->ctx != ctx || src->capture_index < 0 ||
 	    !ctx->streaming) {
@@ -834,6 +836,7 @@ static void av1_grain_run(struct v4l2r_context *ctx,
 	}
 
 	v4l2r_sync_capture(ctx, src->capture_index);
+	t[1] = v4l2r_now_ns();
 
 	/* The display picture gets a CAPTURE buffer of this context, like a
 	 * decode target: the same layout as the source, and the wait for
@@ -847,8 +850,10 @@ static void av1_grain_run(struct v4l2r_context *ctx,
 		return;
 	}
 
+	t[2] = v4l2r_now_ns();
 	v4l2r_surface_cpu_begin(ctx->drv, src, DMA_BUF_SYNC_READ);
 	v4l2r_surface_cpu_begin(ctx->drv, dst, DMA_BUF_SYNC_WRITE);
+	t[3] = v4l2r_now_ns();
 
 	sample = src->info && src->info->va_fourcc == VA_FOURCC_P010 ? 2 : 1;
 	av1_grain_image(src, &in, &in_chroma);
@@ -867,6 +872,7 @@ static void av1_grain_run(struct v4l2r_context *ctx,
 	    av1_grain_fits(dst, &out, out_chroma, w, h, sample) &&
 	    codec->grain &&
 	    av1_grain_apply(codec->grain, &job->params, &in, &out, w, h) == 0) {
+		t[4] = v4l2r_now_ns();
 		/* Past the picture (the alignment of the CAPTURE format) dst
 		 * gets what the decoder wrote, as without grain. */
 		av1_copy_rows(out.luma, in.luma, in.luma_pitch, src->height,
@@ -888,13 +894,30 @@ static void av1_grain_run(struct v4l2r_context *ctx,
 			memcpy(dst->map[i], src->map[i],
 			       src->plane_size[i] < dst->plane_size[i] ?
 			       src->plane_size[i] : dst->plane_size[i]);
+		t[4] = v4l2r_now_ns();
 	}
 
+	t[5] = v4l2r_now_ns();
 	v4l2r_surface_cpu_end(ctx->drv, dst, DMA_BUF_SYNC_WRITE);
 	v4l2r_surface_cpu_end(ctx->drv, src, DMA_BUF_SYNC_READ);
+	t[6] = v4l2r_now_ns();
 
+	pthread_mutex_lock(&ctx->drv->mutex);
+	cached = src->cached || dst->cached;
+	pthread_mutex_unlock(&ctx->drv->mutex);
 	dst->status = VASurfaceReady;
 
+	/* Where the time goes: the runs this one did first (others), the wait
+	 * for the source's decode, the display picture's binding (its waits
+	 * included), the cache syncs before and after, the synthesis (or the
+	 * copy) and the rows past the picture. */
+	v4l2r_trace("av1 grain parts (surface 0x%08x -> 0x%08x, %s): others %.3f, "
+		    "wait %.3f, bind %.3f, sync %.3f, %s %.3f, margins %.3f, "
+		    "end %.3f ms\n", src->id, dst->id,
+		    cached ? "cached" : "uncached",
+		    (t[0] - t0) / 1e6, (t[1] - t[0]) / 1e6, (t[2] - t[1]) / 1e6,
+		    (t[3] - t[2]) / 1e6, how, (t[4] - t[3]) / 1e6,
+		    (t[5] - t[4]) / 1e6, (t[6] - t[5]) / 1e6);
 	v4l2r_trace("av1 grain (surface 0x%08x -> 0x%08x, %ux%u): %s %.2f ms\n",
 		    src->id, dst->id, w, h, how, (v4l2r_now_ns() - t0) / 1e6);
 }
