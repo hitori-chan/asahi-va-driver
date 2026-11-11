@@ -74,9 +74,8 @@ void v4l2r_trace(const char *fmt, ...)
 /*
  * LIBVA_V4L2_CACHE, for A/B runs on one kernel: "coherent" never asks for
  * cached CAPTURE memory (the driver as before the cache hints), "nosettle"
- * keeps it cached without v4l2r_surface_settle(), "noclaim" keeps it cached
- * but writes AV1's film grain without claiming the lines first (DC ZVA).
- * Unset or anything else: cached wherever the kernel offers it.
+ * keeps it cached without v4l2r_surface_settle(). Unset or anything else:
+ * cached wherever the kernel offers it.
  */
 enum v4l2r_cache_mode v4l2r_cache_mode(void)
 {
@@ -89,8 +88,6 @@ enum v4l2r_cache_mode v4l2r_cache_mode(void)
 			mode = V4L2R_CACHE_COHERENT;
 		else if (env && !strcmp(env, "nosettle"))
 			mode = V4L2R_CACHE_NOSETTLE;
-		else if (env && !strcmp(env, "noclaim"))
-			mode = V4L2R_CACHE_NOCLAIM;
 		else
 			mode = V4L2R_CACHE_DEFAULT;
 	}

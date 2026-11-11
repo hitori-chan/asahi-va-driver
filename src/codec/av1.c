@@ -808,7 +808,7 @@ static void av1_grain_run(struct v4l2r_context *ctx,
 	uint64_t t0 = v4l2r_now_ns(), t[7];
 	const char *how = "grain";
 	static bool warned;
-	bool cached, claim;
+	bool cached;
 
 	/* What dst holds now is replaced: write first what is read from it. */
 	av1_grain_release(ctx, dst);
@@ -844,13 +844,11 @@ static void av1_grain_run(struct v4l2r_context *ctx,
 
 	pthread_mutex_lock(&ctx->drv->mutex);
 	cached = src->cached || dst->cached;
-	claim = dst->cached && v4l2r_cache_mode() != V4L2R_CACHE_NOCLAIM;
 	pthread_mutex_unlock(&ctx->drv->mutex);
 
 	sample = src->info && src->info->va_fourcc == VA_FOURCC_P010 ? 2 : 1;
 	av1_grain_image(src, &in, &in_chroma);
 	av1_grain_image(dst, &out, &out_chroma);
-	out.cacheable = claim;
 
 	if (!codec->grain)
 		codec->grain = av1_grain_state_new();
@@ -907,10 +905,10 @@ static void av1_grain_run(struct v4l2r_context *ctx,
 	 * for the source's decode, the display picture's binding (its waits
 	 * included), the cache syncs before and after, the synthesis (or the
 	 * copy) and the rows past the picture. */
-	v4l2r_trace("av1 grain parts (surface 0x%08x -> 0x%08x, %s%s): others %.3f, "
+	v4l2r_trace("av1 grain parts (surface 0x%08x -> 0x%08x, %s): others %.3f, "
 		    "wait %.3f, bind %.3f, sync %.3f, %s %.3f, margins %.3f, "
 		    "end %.3f ms\n", src->id, dst->id,
-		    cached ? "cached" : "uncached", claim ? ", claimed" : "",
+		    cached ? "cached" : "uncached",
 		    (t[0] - t0) / 1e6, (t[1] - t[0]) / 1e6, (t[2] - t[1]) / 1e6,
 		    (t[3] - t[2]) / 1e6, how, (t[4] - t[3]) / 1e6,
 		    (t[5] - t[4]) / 1e6, (t[6] - t[5]) / 1e6);

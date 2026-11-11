@@ -216,7 +216,6 @@ enum v4l2r_cache_mode {
 	V4L2R_CACHE_DEFAULT,	/* cached where the kernel offers it */
 	V4L2R_CACHE_COHERENT,	/* "coherent": never ask for cached memory */
 	V4L2R_CACHE_NOSETTLE,	/* "nosettle": cached, v4l2r_surface_settle() off */
-	V4L2R_CACHE_NOCLAIM,	/* "noclaim": cached, the grain's lines not claimed */
 };
 enum v4l2r_cache_mode v4l2r_cache_mode(void);
 

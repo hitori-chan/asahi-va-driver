@@ -18,8 +18,7 @@
  * whole (the bytes past the picture copied), with memcpy() through a row
  * buffer: a CAPTURE buffer of a decoder that is not DMA-coherent (Apple's
  * AVD) may be mapped uncached, where a load per sample would cost a bus read
- * each. Into a cacheable destination, the lines of a row are claimed with
- * DC ZVA before they are written, so that writing them does not read them.
+ * each.
  */
 
 #include <stdlib.h>
@@ -228,9 +227,6 @@ struct av1_grain_state {
 	 * it lies between two of the points' 8-bit scaling values */
 	uint8_t scale[3][1024];
 
-	/* DC ZVA zeroes 64-byte blocks here (DCZID_EL0) */
-	bool zva;
-
 	/*
 	 * The random offset of each 32x32 block (the 8 bits of section
 	 * 7.18.3.5: offsetX in the high nibble, offsetY in the low), for the
@@ -284,27 +280,9 @@ static unsigned int get_random_number(struct av1_grain_state *state,
 	return (r >> (16 - bits)) & ((1u << bits) - 1);
 }
 
-/* Whether DC ZVA zeroes 64-byte blocks: DCZID_EL0's DZP clear and its
- * block size (4 << BS bytes) 64. */
-static bool zva_usable(void)
-{
-#ifdef __aarch64__
-	uint64_t dczid;
-
-	__asm__ ("mrs %0, dczid_el0" : "=r" (dczid));
-	return !(dczid & 16) && (4u << (dczid & 15)) == 64;
-#else
-	return false;
-#endif
-}
-
 struct av1_grain_state *av1_grain_state_new(void)
 {
-	struct av1_grain_state *state = calloc(1, sizeof(*state));
-
-	if (state)
-		state->zva = zva_usable();
-	return state;
+	return calloc(1, sizeof(struct av1_grain_state));
 }
 
 void av1_grain_state_free(struct av1_grain_state *state)
@@ -1087,30 +1065,6 @@ static void blend_chroma_row(const struct av1_grain_state *state,
 }
 
 /*
- * Write a row of n bytes from buf into the picture at dst. A cacheable
- * destination's whole 64-byte lines are zeroed by DC ZVA first, which
- * allocates them in the cache without reading them from memory; memcpy()
- * then overwrites every byte of them.
- */
-static void write_row(const struct av1_grain_state *state, uint8_t *dst,
-		      const uint8_t *buf, size_t n, bool claim)
-{
-#ifdef __aarch64__
-	if (claim && state->zva) {
-		uintptr_t line = ((uintptr_t)dst + 63) & ~(uintptr_t)63;
-		uintptr_t end = ((uintptr_t)dst + n) & ~(uintptr_t)63;
-
-		for (; line < end; line += 64)
-			__asm__ volatile ("dc zva, %0" : : "r" (line) : "memory");
-	}
-#else
-	(void)state;
-	(void)claim;
-#endif
-	memcpy(dst, buf, n);
-}
-
-/*
  * The add noise synthesis process, section 7.18.3.5, row by row, for 4:2:0
  * (av1_grain_supported()): each chroma row with the luma row it sits on,
  * whose source samples it reads. Every row is written whole: past the
@@ -1182,8 +1136,7 @@ static void add_noise(struct av1_grain_state *state,
 				       chroma_pitch);
 				if (!chroma_noise) {
 					/* mono_chrome, or no noise for either: the row as decoded */
-					write_row(state, cout, state->chroma_in, chroma_pitch,
-						  dst->cacheable);
+					memcpy(cout, state->chroma_in, chroma_pitch);
 				} else {
 					stripe_row(state->noise[1], state->cb_grain, cur, blocks, ci,
 						   true, overlap, grain_min, grain_max);
@@ -1202,13 +1155,12 @@ static void add_noise(struct av1_grain_state *state,
 					blend_chroma_row(state, &b, w, p010);
 					memcpy(state->chroma_out + chroma_bytes,
 					       state->chroma_in + chroma_bytes, chroma_pitch - chroma_bytes);
-					write_row(state, cout, state->chroma_out, chroma_pitch,
-						  dst->cacheable);
+					memcpy(cout, state->chroma_out, chroma_pitch);
 				}
 			}
 
 			if (!luma_noise) {
-				write_row(state, out, state->luma_in, luma_pitch, dst->cacheable);
+				memcpy(out, state->luma_in, luma_pitch);
 				continue;
 			}
 			stripe_row(state->noise[0], state->luma_grain, cur, blocks, i, false,
@@ -1222,7 +1174,7 @@ static void add_noise(struct av1_grain_state *state,
 			blend_luma(state, &b, w, p010);
 			memcpy(state->luma_out + luma_bytes, state->luma_in + luma_bytes,
 			       luma_pitch - luma_bytes);
-			write_row(state, out, state->luma_out, luma_pitch, dst->cacheable);
+			memcpy(out, state->luma_out, luma_pitch);
 		}
 	}
 }

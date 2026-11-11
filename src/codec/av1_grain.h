@@ -60,9 +60,6 @@ struct av1_grain_image {
 	uint8_t *chroma;
 	size_t luma_pitch;
 	size_t chroma_pitch;
-	/* The CPU maps it write-back cacheable (a destination's whole lines
-	 * are then claimed without being read; see av1_grain.c). */
-	bool cacheable;
 };
 
 struct av1_grain_state;
