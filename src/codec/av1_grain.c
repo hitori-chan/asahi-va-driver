@@ -666,7 +666,8 @@ blend_luma_c(const struct av1_grain_state *state, const struct blend *b,
 	const int16_t *restrict noise = state->noise[0];
 	const uint8_t *restrict scale = state->scale[0];
 	uint8_t *restrict scaling = state->scaling[0];
-	int round = 1 << (b->shift - 1);
+	const unsigned int shift = b->shift;
+	const int round = 1 << (shift - 1), lo = b->min_luma, hi = b->max_luma;
 
 	if (p010) {
 		const uint16_t *restrict in = (const uint16_t *)state->luma_in;
@@ -675,9 +676,9 @@ blend_luma_c(const struct av1_grain_state *state, const struct blend *b,
 		for (unsigned int x = 0; x < w; x++)
 			scaling[x] = scale[in[x] >> 6];
 		for (unsigned int x = 0; x < w; x++) {
-			int v = (in[x] >> 6) + ((scaling[x] * noise[x] + round) >> b->shift);
+			int v = (in[x] >> 6) + ((scaling[x] * noise[x] + round) >> shift);
 
-			out[x] = clip3(b->min_luma, b->max_luma, v) << 6;
+			out[x] = clip3(lo, hi, v) << 6;
 		}
 	} else {
 		const uint8_t *restrict in = state->luma_in;
@@ -686,9 +687,9 @@ blend_luma_c(const struct av1_grain_state *state, const struct blend *b,
 		for (unsigned int x = 0; x < w; x++)
 			scaling[x] = scale[in[x]];
 		for (unsigned int x = 0; x < w; x++) {
-			int v = in[x] + ((scaling[x] * noise[x] + round) >> b->shift);
+			int v = in[x] + ((scaling[x] * noise[x] + round) >> shift);
 
-			out[x] = clip3(b->min_luma, b->max_luma, v);
+			out[x] = clip3(lo, hi, v);
 		}
 	}
 }
@@ -705,7 +706,12 @@ blend_chroma_c(const struct av1_grain_state *state, const struct blend *b,
 	uint16_t *restrict m0 = state->merged[0], *restrict m1 = state->merged[1];
 	uint8_t *restrict s0 = state->scaling[0], *restrict s1 = state->scaling[1];
 	const int16_t *restrict n0 = state->noise[1], *restrict n1 = state->noise[2];
-	int round = 1 << (b->shift - 1);
+	const unsigned int shift = b->shift;
+	const int round = 1 << (shift - 1), max = b->max_sample;
+	const int lm0 = b->luma_mult[0], mu0 = b->mult[0], off0 = b->offset[0];
+	const int lm1 = b->luma_mult[1], mu1 = b->mult[1], off1 = b->offset[1];
+	const int lo0 = b->min_chroma[0], hi0 = b->max_chroma[0];
+	const int lo1 = b->min_chroma[1], hi1 = b->max_chroma[1];
 
 	if (p010) {
 		const uint16_t *restrict luma = (const uint16_t *)state->luma_in;
@@ -727,10 +733,8 @@ blend_chroma_c(const struct av1_grain_state *state, const struct blend *b,
 		for (unsigned int x = 0; x < cw; x++) {
 			int a = average[x], u = in[2 * x] >> 6, v = in[2 * x + 1] >> 6;
 
-			m0[x] = clip3(0, b->max_sample, ((a * b->luma_mult[0] + u * b->mult[0]) >> 6) +
-				      b->offset[0]);
-			m1[x] = clip3(0, b->max_sample, ((a * b->luma_mult[1] + v * b->mult[1]) >> 6) +
-				      b->offset[1]);
+			m0[x] = clip3(0, max, ((a * lm0 + u * mu0) >> 6) + off0);
+			m1[x] = clip3(0, max, ((a * lm1 + v * mu1) >> 6) + off1);
 		}
 	} else {
 		const uint8_t *restrict in = state->chroma_in;
@@ -738,10 +742,8 @@ blend_chroma_c(const struct av1_grain_state *state, const struct blend *b,
 		for (unsigned int x = 0; x < cw; x++) {
 			int a = average[x], u = in[2 * x], v = in[2 * x + 1];
 
-			m0[x] = clip3(0, b->max_sample, ((a * b->luma_mult[0] + u * b->mult[0]) >> 6) +
-				      b->offset[0]);
-			m1[x] = clip3(0, b->max_sample, ((a * b->luma_mult[1] + v * b->mult[1]) >> 6) +
-				      b->offset[1]);
+			m0[x] = clip3(0, max, ((a * lm0 + u * mu0) >> 6) + off0);
+			m1[x] = clip3(0, max, ((a * lm1 + v * mu1) >> 6) + off1);
 		}
 	}
 
@@ -755,22 +757,22 @@ blend_chroma_c(const struct av1_grain_state *state, const struct blend *b,
 		uint16_t *restrict out = (uint16_t *)state->chroma_out;
 
 		for (unsigned int x = 0; x < cw; x++) {
-			int u = (in[2 * x] >> 6) + ((s0[x] * n0[x] + round) >> b->shift);
-			int v = (in[2 * x + 1] >> 6) + ((s1[x] * n1[x] + round) >> b->shift);
+			int u = (in[2 * x] >> 6) + ((s0[x] * n0[x] + round) >> shift);
+			int v = (in[2 * x + 1] >> 6) + ((s1[x] * n1[x] + round) >> shift);
 
-			out[2 * x] = clip3(b->min_chroma[0], b->max_chroma[0], u) << 6;
-			out[2 * x + 1] = clip3(b->min_chroma[1], b->max_chroma[1], v) << 6;
+			out[2 * x] = clip3(lo0, hi0, u) << 6;
+			out[2 * x + 1] = clip3(lo1, hi1, v) << 6;
 		}
 	} else {
 		const uint8_t *restrict in = state->chroma_in;
 		uint8_t *restrict out = state->chroma_out;
 
 		for (unsigned int x = 0; x < cw; x++) {
-			int u = in[2 * x] + ((s0[x] * n0[x] + round) >> b->shift);
-			int v = in[2 * x + 1] + ((s1[x] * n1[x] + round) >> b->shift);
+			int u = in[2 * x] + ((s0[x] * n0[x] + round) >> shift);
+			int v = in[2 * x + 1] + ((s1[x] * n1[x] + round) >> shift);
 
-			out[2 * x] = clip3(b->min_chroma[0], b->max_chroma[0], u);
-			out[2 * x + 1] = clip3(b->min_chroma[1], b->max_chroma[1], v);
+			out[2 * x] = clip3(lo0, hi0, u);
+			out[2 * x + 1] = clip3(lo1, hi1, v);
 		}
 	}
 }
