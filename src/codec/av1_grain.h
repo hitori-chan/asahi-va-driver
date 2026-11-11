@@ -60,6 +60,9 @@ struct av1_grain_image {
 	uint8_t *chroma;
 	size_t luma_pitch;
 	size_t chroma_pitch;
+	/* The CPU maps it write-back cacheable (a destination's whole lines
+	 * are then claimed without being read; see av1_grain.c). */
+	bool cacheable;
 };
 
 struct av1_grain_state;
@@ -73,10 +76,11 @@ bool av1_grain_supported(const struct av1_grain_params *params);
 
 /*
  * Write src with grain added into dst, a picture w samples wide and h
- * high (UpscaledWidth and FrameHeight): every sample of the w x h picture
- * and its chroma is written, the ones the grain leaves as they are copied.
- * Returns 0, or -1 when the parameters are not supported or memory runs out
- * (dst then unwritten).
+ * high (UpscaledWidth and FrameHeight), src and dst with the same pitches:
+ * the h luma rows and (h + 1) / 2 chroma rows are written whole, the
+ * samples the grain leaves as they are and the bytes past the picture (up
+ * to the pitch) copied from src. Returns 0, or -1 when the parameters or
+ * the layout are not supported or memory runs out (dst then unwritten).
  */
 int av1_grain_apply(struct av1_grain_state *state,
 		    const struct av1_grain_params *params,

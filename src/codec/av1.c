@@ -740,19 +740,6 @@ static bool av1_grain_fits(const struct v4l2r_surface *surface,
 	       chroma_rows * image->chroma_pitch <= chroma_size;
 }
 
-/* Copy rows of bytes from src to dst: the part of the first rows past
- * skip bytes, the whole of the rest. */
-static void av1_copy_rows(uint8_t *dst, const uint8_t *src, size_t pitch,
-			  size_t rows, size_t skip_rows, size_t skip)
-{
-	for (size_t y = 0; y < rows; y++) {
-		size_t from = y < skip_rows ? skip : 0;
-
-		memcpy(dst + y * pitch + from, src + y * pitch + from,
-		       pitch - from);
-	}
-}
-
 static void av1_grain_take(struct av1_context *codec, unsigned int i,
 			   struct av1_grain_job *job)
 {
@@ -821,7 +808,7 @@ static void av1_grain_run(struct v4l2r_context *ctx,
 	uint64_t t0 = v4l2r_now_ns(), t[7];
 	const char *how = "grain";
 	static bool warned;
-	bool cached;
+	bool cached, claim;
 
 	/* What dst holds now is replaced: write first what is read from it. */
 	av1_grain_release(ctx, dst);
@@ -855,9 +842,15 @@ static void av1_grain_run(struct v4l2r_context *ctx,
 	v4l2r_surface_cpu_begin(ctx->drv, dst, DMA_BUF_SYNC_WRITE);
 	t[3] = v4l2r_now_ns();
 
+	pthread_mutex_lock(&ctx->drv->mutex);
+	cached = src->cached || dst->cached;
+	claim = dst->cached && v4l2r_cache_mode() != V4L2R_CACHE_NOCLAIM;
+	pthread_mutex_unlock(&ctx->drv->mutex);
+
 	sample = src->info && src->info->va_fourcc == VA_FOURCC_P010 ? 2 : 1;
 	av1_grain_image(src, &in, &in_chroma);
 	av1_grain_image(dst, &out, &out_chroma);
+	out.cacheable = claim;
 
 	if (!codec->grain)
 		codec->grain = av1_grain_state_new();
@@ -872,15 +865,21 @@ static void av1_grain_run(struct v4l2r_context *ctx,
 	    av1_grain_fits(dst, &out, out_chroma, w, h, sample) &&
 	    codec->grain &&
 	    av1_grain_apply(codec->grain, &job->params, &in, &out, w, h) == 0) {
+		size_t chroma_rows = (in_chroma < out_chroma ? in_chroma : out_chroma) /
+				     in.chroma_pitch;
+
 		t[4] = v4l2r_now_ns();
 		/* Past the picture (the alignment of the CAPTURE format) dst
-		 * gets what the decoder wrote, as without grain. */
-		av1_copy_rows(out.luma, in.luma, in.luma_pitch, src->height,
-			      h, (size_t)w * sample);
-		av1_copy_rows(out.chroma, in.chroma, in.chroma_pitch,
-			      (in_chroma < out_chroma ? in_chroma : out_chroma) /
-			      in.chroma_pitch, (h + 1) / 2,
-			      (size_t)(w + 1) / 2 * 2 * sample);
+		 * gets what the decoder wrote, as without grain: the
+		 * synthesis wrote the picture's rows whole, the rows below
+		 * it follow. */
+		memcpy(out.luma + (size_t)h * in.luma_pitch,
+		       in.luma + (size_t)h * in.luma_pitch,
+		       (size_t)(src->height - h) * in.luma_pitch);
+		if (chroma_rows > (h + 1) / 2)
+			memcpy(out.chroma + (size_t)(h + 1) / 2 * in.chroma_pitch,
+			       in.chroma + (size_t)(h + 1) / 2 * in.chroma_pitch,
+			       (chroma_rows - (h + 1) / 2) * in.chroma_pitch);
 	} else {
 		/* The picture without grain. */
 		how = "copy";
@@ -902,19 +901,16 @@ static void av1_grain_run(struct v4l2r_context *ctx,
 	v4l2r_surface_cpu_end(ctx->drv, src, DMA_BUF_SYNC_READ);
 	t[6] = v4l2r_now_ns();
 
-	pthread_mutex_lock(&ctx->drv->mutex);
-	cached = src->cached || dst->cached;
-	pthread_mutex_unlock(&ctx->drv->mutex);
 	dst->status = VASurfaceReady;
 
 	/* Where the time goes: the runs this one did first (others), the wait
 	 * for the source's decode, the display picture's binding (its waits
 	 * included), the cache syncs before and after, the synthesis (or the
 	 * copy) and the rows past the picture. */
-	v4l2r_trace("av1 grain parts (surface 0x%08x -> 0x%08x, %s): others %.3f, "
+	v4l2r_trace("av1 grain parts (surface 0x%08x -> 0x%08x, %s%s): others %.3f, "
 		    "wait %.3f, bind %.3f, sync %.3f, %s %.3f, margins %.3f, "
 		    "end %.3f ms\n", src->id, dst->id,
-		    cached ? "cached" : "uncached",
+		    cached ? "cached" : "uncached", claim ? ", claimed" : "",
 		    (t[0] - t0) / 1e6, (t[1] - t[0]) / 1e6, (t[2] - t[1]) / 1e6,
 		    (t[3] - t[2]) / 1e6, how, (t[4] - t[3]) / 1e6,
 		    (t[5] - t[4]) / 1e6, (t[6] - t[5]) / 1e6);

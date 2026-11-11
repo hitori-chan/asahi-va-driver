@@ -3,25 +3,43 @@
  * AV1 film grain synthesis, written from the AV1 specification, section
  * 7.18.3 ("Film grain synthesis process"): the random number process, the
  * grain templates with their auto-regressive filter, the scaling lookup and
- * the noise added in 32-row stripes of 32x32 blocks. Section 7.18.3's
- * noiseStripe and noiseImage are built two stripes at a time, one noise row
- * at a time, which gives the same samples.
+ * the noise added in 32-row stripes of 32x32 blocks.
+ *
+ * Section 7.18.3's noiseStripe and noiseImage are never stored: each row of
+ * noiseImage is put together when its picture row is reached, from the
+ * templates at the offsets of its stripe's blocks (and, for the first rows of
+ * a stripe, of the stripe above), which gives the same samples. The noise is
+ * then added in passes over the row that vectorise: the scaling values looked
+ * up per sample (the only gather), then the multiply, rounding and clipping.
+ * On AArch64 these passes are NEON; elsewhere plain C for the compiler.
  *
  * The decoded picture (the reference, without grain) is read from one
- * buffer and the picture with grain written into another, each row once
- * with memcpy() through a row buffer: a CAPTURE buffer of a decoder that is
- * not DMA-coherent (Apple's AVD) is mapped uncached, where a load per sample
- * would cost a bus read each.
+ * buffer and the picture with grain written into another, each row once and
+ * whole (the bytes past the picture copied), with memcpy() through a row
+ * buffer: a CAPTURE buffer of a decoder that is not DMA-coherent (Apple's
+ * AVD) may be mapped uncached, where a load per sample would cost a bus read
+ * each. Into a cacheable destination, the lines of a row are claimed with
+ * DC ZVA before they are written, so that writing them does not read them.
  */
 
 #include <stdlib.h>
 #include <string.h>
+
+/* NEON on AArch64; AV1_GRAIN_NO_NEON (tests) takes the C passes there. */
+#if defined(__aarch64__) && !defined(AV1_GRAIN_NO_NEON)
+#define GRAIN_NEON 1
+#include <arm_neon.h>
+#endif
 
 #include "av1_grain.h"
 
 /* The grain templates: LumaGrain is 82 x 73, CbGrain and CrGrain at most. */
 #define GRAIN_W		82
 #define GRAIN_H		73
+
+/* Room past each row buffer: the vector passes run in whole vectors of up
+ * to 32 samples and may read and write past the row's end. */
+#define ROW_PAD		128
 
 /* Gaussian_Sequence (the spec's additional tables, section 10). */
 static const int16_t gaussian_sequence[2048] = {
@@ -206,28 +224,37 @@ struct av1_grain_state {
 	int16_t cb_grain[GRAIN_H][GRAIN_W];
 	int16_t cr_grain[GRAIN_H][GRAIN_W];
 
-	/* scale_lut( plane, index ) at every sample value of the bit depth */
-	int16_t scale[3][1024];
+	/* scale_lut( plane, index ) at every sample value of the bit depth;
+	 * it lies between two of the points' 8-bit scaling values */
+	uint8_t scale[3][1024];
+
+	/* DC ZVA zeroes 64-byte blocks here (DCZID_EL0) */
+	bool zva;
 
 	/*
-	 * noiseStripe for the current and the previous stripe, per plane:
-	 * stripe_rows rows of stripe_stride samples. The previous stripe's
-	 * last rows blend into the current one's first (overlap_flag).
+	 * The random offset of each 32x32 block (the 8 bits of section
+	 * 7.18.3.5: offsetX in the high nibble, offsetY in the low), for the
+	 * current stripe and the stripe above.
 	 */
-	int16_t *stripe[2][3];
-	size_t stripe_stride[3];
-	unsigned int stripe_rows[3];
+	uint8_t *offsets[2];
 
-	/* One row of noiseImage per plane. */
+	/* A row of noiseImage per plane, and a row of the stripe above's
+	 * noiseStripe for the overlap between stripes. */
 	int16_t *noise[3];
+	int16_t *above;
 
-	/* One luma and one chroma row of the source and of the result. */
+	/* The blend's values per sample: the scaling looked up (luma, or Cb
+	 * and Cr), chroma's average luma and its merged values (the index
+	 * into the scaling lookup). */
+	uint8_t *scaling[2];
+	uint16_t *average;
+	uint16_t *merged[2];
+
+	/* A row of the source and of the result, the whole pitch. */
 	uint8_t *luma_in, *luma_out, *chroma_in, *chroma_out;
 
-	int16_t *buffer;
+	uint8_t *buffer;
 	size_t buffer_size;
-	uint8_t *lines;
-	size_t lines_size;
 };
 
 /* Round2() and Clip3() of the spec's conventions (section 4.7); >> of a
@@ -257,9 +284,27 @@ static unsigned int get_random_number(struct av1_grain_state *state,
 	return (r >> (16 - bits)) & ((1u << bits) - 1);
 }
 
+/* Whether DC ZVA zeroes 64-byte blocks: DCZID_EL0's DZP clear and its
+ * block size (4 << BS bytes) 64. */
+static bool zva_usable(void)
+{
+#ifdef __aarch64__
+	uint64_t dczid;
+
+	__asm__ ("mrs %0, dczid_el0" : "=r" (dczid));
+	return !(dczid & 16) && (4u << (dczid & 15)) == 64;
+#else
+	return false;
+#endif
+}
+
 struct av1_grain_state *av1_grain_state_new(void)
 {
-	return calloc(1, sizeof(struct av1_grain_state));
+	struct av1_grain_state *state = calloc(1, sizeof(*state));
+
+	if (state)
+		state->zva = zva_usable();
+	return state;
 }
 
 void av1_grain_state_free(struct av1_grain_state *state)
@@ -268,7 +313,6 @@ void av1_grain_state_free(struct av1_grain_state *state)
 		return;
 
 	free(state->buffer);
-	free(state->lines);
 	free(state);
 }
 
@@ -306,6 +350,64 @@ bool av1_grain_supported(const struct av1_grain_params *p)
 	return true;
 }
 
+/*
+ * The auto-regressive filter of section 7.18.3.3 over one template, rows
+ * and cols its size. The taps on the rows above are final when a row
+ * starts, so they are summed for the whole row first (a loop that
+ * vectorises); the row's own taps, which depend on the samples just
+ * filtered, follow in order. With luma (chroma's filter), the last
+ * coefficient weighs the luma grain at the same position.
+ */
+static void ar_filter(int16_t (*g)[GRAIN_W], int rows, int cols,
+		      const int8_t *coeffs, int lag, unsigned int ar_shift,
+		      const int16_t (*luma)[GRAIN_W], unsigned int subx,
+		      unsigned int suby, int grain_min, int grain_max)
+{
+	int span = 2 * lag + 1;
+	const int8_t *own = coeffs + lag * span;
+	int sum[GRAIN_W];
+
+	for (int y = 3; y < rows; y++) {
+		int16_t *row = g[y];
+
+		for (int x = 3; x < cols - 3; x++)
+			sum[x] = 0;
+		for (int dr = -lag; dr < 0; dr++) {
+			for (int dc = -lag; dc <= lag; dc++) {
+				int c = coeffs[(dr + lag) * span + dc + lag];
+				const int16_t *r = g[y + dr] + dc;
+
+				for (int x = 3; x < cols - 3; x++)
+					sum[x] += r[x] * c;
+			}
+		}
+		if (luma) {
+			int c = own[lag];
+			const int16_t *l0 = luma[((y - 3) << suby) + 3];
+			const int16_t *l1 = luma[((y - 3) << suby) + 3 + suby];
+
+			for (int x = 3; x < cols - 3; x++) {
+				int lx = ((x - 3) << subx) + 3;
+				int l = l0[lx];
+
+				if (subx)
+					l += l0[lx + 1];
+				if (suby)
+					l += l1[lx] + (subx ? l1[lx + 1] : 0);
+				sum[x] += round2(l, subx + suby) * c;
+			}
+		}
+
+		for (int x = 3; x < cols - 3; x++) {
+			int s = sum[x];
+
+			for (int dc = -lag; dc < 0; dc++)
+				s += row[x + dc] * own[dc + lag];
+			row[x] = clip3(grain_min, grain_max, row[x] + round2(s, ar_shift));
+		}
+	}
+}
+
 /* The generate grain process, section 7.18.3.3. */
 static void generate_grain(struct av1_grain_state *state,
 			   const struct av1_grain_params *p,
@@ -317,36 +419,19 @@ static void generate_grain(struct av1_grain_state *state,
 	unsigned int subx = p->subsampling_x, suby = p->subsampling_y;
 	int chroma_w, chroma_h;
 
-	/* White noise for luma. */
-	state->random = p->grain_seed;
-	for (int y = 0; y < GRAIN_H; y++) {
-		for (int x = 0; x < GRAIN_W; x++) {
-			int g = 0;
-
-			if (p->num_y_points > 0)
-				g = gaussian_sequence[get_random_number(state, 11)];
-			state->luma_grain[y][x] = round2(g, shift);
-		}
-	}
-
-	/* The auto-regressive filter over it. */
-	for (int y = 3; y < GRAIN_H; y++) {
-		for (int x = 3; x < GRAIN_W - 3; x++) {
-			int s = 0, pos = 0;
-
-			for (int dr = -lag; dr <= 0; dr++) {
-				for (int dc = -lag; dc <= lag; dc++) {
-					if (dr == 0 && dc == 0)
-						break;
-					s += state->luma_grain[y + dr][x + dc] *
-					     p->ar_coeffs_y[pos];
-					pos++;
-				}
-			}
-			state->luma_grain[y][x] =
-				clip3(grain_min, grain_max,
-				      state->luma_grain[y][x] + round2(s, ar_shift));
-		}
+	/* White noise for luma, then the auto-regressive filter over it
+	 * (which leaves a template of zeros as it is). */
+	if (p->num_y_points > 0) {
+		state->random = p->grain_seed;
+		for (int y = 0; y < GRAIN_H; y++)
+			for (int x = 0; x < GRAIN_W; x++)
+				state->luma_grain[y][x] =
+					round2(gaussian_sequence[get_random_number(state, 11)],
+					       shift);
+		ar_filter(state->luma_grain, GRAIN_H, GRAIN_W, p->ar_coeffs_y, lag,
+			  ar_shift, NULL, 0, 0, grain_min, grain_max);
+	} else {
+		memset(state->luma_grain, 0, sizeof(state->luma_grain));
 	}
 
 	if (p->mono_chrome)
@@ -355,66 +440,24 @@ static void generate_grain(struct av1_grain_state *state,
 	chroma_w = subx ? 44 : 82;
 	chroma_h = suby ? 38 : 73;
 
-	state->random = p->grain_seed ^ 0xb524;
-	for (int y = 0; y < chroma_h; y++) {
-		for (int x = 0; x < chroma_w; x++) {
-			int g = 0;
+	for (unsigned int plane = 1; plane < 3; plane++) {
+		int16_t (*g)[GRAIN_W] = plane == 1 ? state->cb_grain : state->cr_grain;
+		unsigned int points = plane == 1 ? p->num_cb_points : p->num_cr_points;
 
-			if (p->num_cb_points > 0 || p->chroma_scaling_from_luma)
-				g = gaussian_sequence[get_random_number(state, 11)];
-			state->cb_grain[y][x] = round2(g, shift);
-		}
-	}
+		state->random = p->grain_seed ^ (plane == 1 ? 0xb524 : 0x49d8);
+		for (int y = 0; y < chroma_h; y++) {
+			for (int x = 0; x < chroma_w; x++) {
+				int r = 0;
 
-	state->random = p->grain_seed ^ 0x49d8;
-	for (int y = 0; y < chroma_h; y++) {
-		for (int x = 0; x < chroma_w; x++) {
-			int g = 0;
-
-			if (p->num_cr_points > 0 || p->chroma_scaling_from_luma)
-				g = gaussian_sequence[get_random_number(state, 11)];
-			state->cr_grain[y][x] = round2(g, shift);
-		}
-	}
-
-	/* The chroma filter, with a term correlating it with the luma grain
-	 * at the centre position. */
-	for (int y = 3; y < chroma_h; y++) {
-		for (int x = 3; x < chroma_w - 3; x++) {
-			int s0 = 0, s1 = 0, pos = 0;
-
-			for (int dr = -lag; dr <= 0; dr++) {
-				for (int dc = -lag; dc <= lag; dc++) {
-					int c0 = p->ar_coeffs_cb[pos];
-					int c1 = p->ar_coeffs_cr[pos];
-
-					if (dr == 0 && dc == 0) {
-						if (p->num_y_points > 0) {
-							int luma = 0;
-							int luma_x = ((x - 3) << subx) + 3;
-							int luma_y = ((y - 3) << suby) + 3;
-
-							for (unsigned int i = 0; i <= suby; i++)
-								for (unsigned int j = 0; j <= subx; j++)
-									luma += state->luma_grain[luma_y + i][luma_x + j];
-							luma = round2(luma, subx + suby);
-							s0 += luma * c0;
-							s1 += luma * c1;
-						}
-						break;
-					}
-					s0 += state->cb_grain[y + dr][x + dc] * c0;
-					s1 += state->cr_grain[y + dr][x + dc] * c1;
-					pos++;
-				}
+				if (points > 0 || p->chroma_scaling_from_luma)
+					r = gaussian_sequence[get_random_number(state, 11)];
+				g[y][x] = round2(r, shift);
 			}
-			state->cb_grain[y][x] =
-				clip3(grain_min, grain_max,
-				      state->cb_grain[y][x] + round2(s0, ar_shift));
-			state->cr_grain[y][x] =
-				clip3(grain_min, grain_max,
-				      state->cr_grain[y][x] + round2(s1, ar_shift));
 		}
+		ar_filter(g, chroma_h, chroma_w,
+			  plane == 1 ? p->ar_coeffs_cb : p->ar_coeffs_cr, lag, ar_shift,
+			  p->num_y_points > 0 ? (const int16_t (*)[GRAIN_W])state->luma_grain : NULL,
+			  subx, suby, grain_min, grain_max);
 	}
 }
 
@@ -478,278 +521,598 @@ static void init_scaling(struct av1_grain_state *state,
 	}
 }
 
-static int alloc_stripes(struct av1_grain_state *state,
-			 const struct av1_grain_params *p, unsigned int w,
-			 unsigned int blocks, unsigned int planes)
+/* The row buffers, carved out of one allocation in 64-byte steps. */
+static int alloc_rows(struct av1_grain_state *state, unsigned int blocks,
+		      size_t luma_pitch, size_t chroma_pitch)
 {
-	unsigned int subx = p->subsampling_x, suby = p->subsampling_y;
-	size_t chroma_w = (w + subx) >> subx;
-	size_t total = 0, size;
-	int16_t *next;
+	/* A noise row holds a whole number of blocks (32 * blocks luma
+	 * samples, at least the width), with room for the vector passes. */
+	size_t wide = 32 * (size_t)blocks + ROW_PAD;
+	size_t sizes[] = {
+		blocks, blocks,					/* offsets */
+		2 * wide, 2 * wide, 2 * wide, 2 * wide,		/* noise, above */
+		wide, wide,					/* scaling */
+		2 * wide, 2 * wide, 2 * wide,			/* average, merged */
+		luma_pitch + ROW_PAD, luma_pitch + ROW_PAD,	/* luma_in, _out */
+		chroma_pitch + ROW_PAD, chroma_pitch + ROW_PAD,	/* chroma_in, _out */
+	};
+	enum { N = sizeof(sizes) / sizeof(sizes[0]) };
+	uint8_t *at[N];
+	size_t total = 0;
 
-	/* Each 32x32 block writes 34 samples across from 2 * x (luma, or
-	 * chroma without subsampling) or 17 from x: the last block reaches
-	 * past w, never read. */
-	state->stripe_stride[0] = 32 * (size_t)blocks + 2;
-	state->stripe_rows[0] = 34;
-	for (unsigned int plane = 1; plane < 3; plane++) {
-		state->stripe_stride[plane] = subx ? 16 * (size_t)blocks + 1 :
-						     32 * (size_t)blocks + 2;
-		state->stripe_rows[plane] = 34 >> suby;
-	}
+	for (unsigned int i = 0; i < N; i++)
+		total += (sizes[i] + 63) & ~(size_t)63;
 
-	for (unsigned int plane = 0; plane < planes; plane++)
-		total += 2 * state->stripe_stride[plane] * state->stripe_rows[plane] +
-			 (plane ? chroma_w : w);
+	if (total > state->buffer_size) {
+		void *buffer;
 
-	size = total * sizeof(int16_t);
-	if (size > state->buffer_size) {
-		int16_t *buffer = realloc(state->buffer, size);
-
-		if (!buffer)
+		if (posix_memalign(&buffer, 64, total))
 			return -1;
+		free(state->buffer);
 		state->buffer = buffer;
-		state->buffer_size = size;
+		state->buffer_size = total;
+		/* The vector passes read past a row's end, never using what
+		 * they read there: zeroed once, so that it is defined. */
+		memset(buffer, 0, total);
 	}
 
-	next = state->buffer;
-	for (unsigned int plane = 0; plane < planes; plane++) {
-		size_t stripe = state->stripe_stride[plane] * state->stripe_rows[plane];
-
-		state->stripe[0][plane] = next;
-		state->stripe[1][plane] = next + stripe;
-		state->noise[plane] = next + 2 * stripe;
-		next += 2 * stripe + (plane ? chroma_w : w);
+	total = 0;
+	for (unsigned int i = 0; i < N; i++) {
+		at[i] = state->buffer + total;
+		total += (sizes[i] + 63) & ~(size_t)63;
 	}
-
-	/* Samples of 2 bytes at most; the chroma row interleaves Cb and Cr. */
-	size = 4 * (size_t)w + 8 * chroma_w;
-	if (size > state->lines_size) {
-		uint8_t *lines = realloc(state->lines, size);
-
-		if (!lines)
-			return -1;
-		state->lines = lines;
-		state->lines_size = size;
-	}
-	state->luma_in = state->lines;
-	state->luma_out = state->luma_in + 2 * (size_t)w;
-	state->chroma_in = state->luma_out + 2 * (size_t)w;
-	state->chroma_out = state->chroma_in + 4 * chroma_w;
+	state->offsets[0] = at[0];
+	state->offsets[1] = at[1];
+	state->noise[0] = (int16_t *)at[2];
+	state->noise[1] = (int16_t *)at[3];
+	state->noise[2] = (int16_t *)at[4];
+	state->above = (int16_t *)at[5];
+	state->scaling[0] = at[6];
+	state->scaling[1] = at[7];
+	state->average = (uint16_t *)at[8];
+	state->merged[0] = (uint16_t *)at[9];
+	state->merged[1] = (uint16_t *)at[10];
+	state->luma_in = at[11];
+	state->luma_out = at[12];
+	state->chroma_in = at[13];
+	state->chroma_out = at[14];
 
 	return 0;
 }
 
-/* noiseStripe[ lumaNum ] of the add noise synthesis process, section
- * 7.18.3.5: the grain blocks of one stripe, blended across their vertical
- * edges. */
-static void build_stripe(struct av1_grain_state *state,
-			 const struct av1_grain_params *p,
-			 int16_t *const stripe[3], unsigned int luma_num,
-			 unsigned int blocks, unsigned int planes,
-			 int grain_min, int grain_max)
+/* Each block's offset in stripe luma_num (section 7.18.3.5). */
+static void stripe_offsets(struct av1_grain_state *state,
+			   const struct av1_grain_params *p, unsigned int luma_num,
+			   uint8_t *offsets, unsigned int blocks)
 {
 	state->random = p->grain_seed;
 	state->random ^= ((luma_num * 37 + 178) & 255) << 8;
 	state->random ^= ((luma_num * 173 + 105) & 255);
 
+	for (unsigned int block = 0; block < blocks; block++)
+		offsets[block] = get_random_number(state, 8);
+}
+
+/*
+ * Row r of noiseStripe for one plane (section 7.18.3.5), from its blocks'
+ * offsets: each block's row of the template, and with overlap_flag the
+ * first columns of a block blended with the two (luma) or one (chroma)
+ * columns the block on its left wrote past its edge.
+ */
+static inline __attribute__((always_inline)) void
+stripe_row(int16_t *out, const int16_t (*grain)[GRAIN_W],
+	   const uint8_t *offsets, unsigned int blocks, unsigned int r,
+	   bool chroma, bool overlap, int grain_min, int grain_max)
+{
+	const unsigned int bw = chroma ? 16 : 32;
+
 	for (unsigned int block = 0; block < blocks; block++) {
-		unsigned int x = block * 16;
-		unsigned int rand = get_random_number(state, 8);
-		unsigned int offset_x = rand >> 4;
-		unsigned int offset_y = rand & 15;
+		unsigned int ox = offsets[block] >> 4, oy = offsets[block] & 15;
+		const int16_t *g = chroma ? &grain[6 + oy + r][6 + ox] :
+					    &grain[9 + 2 * oy + r][9 + 2 * ox];
 
-		for (unsigned int plane = 0; plane < planes; plane++) {
-			unsigned int psx = plane ? p->subsampling_x : 0;
-			unsigned int psy = plane ? p->subsampling_y : 0;
-			unsigned int pox = psx ? 6 + offset_x : 9 + offset_x * 2;
-			unsigned int poy = psy ? 6 + offset_y : 9 + offset_y * 2;
-			int16_t (*grain)[GRAIN_W] = plane == 0 ? state->luma_grain :
-						    plane == 1 ? state->cb_grain :
-								 state->cr_grain;
-			size_t stride = state->stripe_stride[plane];
-			int16_t *s = stripe[plane];
+		memcpy(out + block * bw, g, bw * sizeof(*g));
+	}
 
-			for (unsigned int i = 0; i < (34u >> psy); i++) {
-				for (unsigned int j = 0; j < (34u >> psx); j++) {
-					int g = grain[poy + i][pox + j];
+	if (!overlap)
+		return;
 
-					if (psx == 0) {
-						size_t at = i * stride + x * 2 + j;
+	for (unsigned int block = 1; block < blocks; block++) {
+		unsigned int ox = offsets[block - 1] >> 4, oy = offsets[block - 1] & 15;
+		const int16_t *left = chroma ? &grain[6 + oy + r][6 + ox + 16] :
+					       &grain[9 + 2 * oy + r][9 + 2 * ox + 32];
+		int16_t *o = out + block * bw;
 
-						if (j < 2 && p->overlap_flag && x > 0) {
-							int old = s[at];
-
-							if (j == 0)
-								g = old * 27 + g * 17;
-							else
-								g = old * 17 + g * 27;
-							g = clip3(grain_min, grain_max, round2(g, 5));
-						}
-						s[at] = g;
-					} else {
-						size_t at = i * stride + x + j;
-
-						if (j == 0 && p->overlap_flag && x > 0) {
-							int old = s[at];
-
-							g = old * 23 + g * 22;
-							g = clip3(grain_min, grain_max, round2(g, 5));
-						}
-						s[at] = g;
-					}
-				}
-			}
+		if (chroma) {
+			o[0] = clip3(grain_min, grain_max, round2(left[0] * 23 + o[0] * 22, 5));
+		} else {
+			o[0] = clip3(grain_min, grain_max, round2(left[0] * 27 + o[0] * 17, 5));
+			o[1] = clip3(grain_min, grain_max, round2(left[1] * 17 + o[1] * 27, 5));
 		}
 	}
 }
 
-/* One row of noiseImage[ plane ]: row i of the current stripe, blended
- * with the previous stripe's overlap rows across their horizontal edge. */
-static void noise_row(const struct av1_grain_state *state,
-		      const struct av1_grain_params *p, unsigned int plane,
-		      const int16_t *cur, const int16_t *prev, unsigned int i,
-		      unsigned int width, int grain_min, int grain_max)
+/* The overlap between stripes: a row of noiseImage from the stripe above's
+ * row (old) and this stripe's (cur). */
+static void blend_rows(int16_t *restrict cur, const int16_t *restrict old,
+		       unsigned int n, int w_old, int w_cur, int grain_min,
+		       int grain_max)
 {
-	unsigned int psy = plane ? p->subsampling_y : 0;
-	size_t stride = state->stripe_stride[plane];
-	const int16_t *row = cur + i * stride;
-	int16_t *out = state->noise[plane];
-
-	if (!prev || !p->overlap_flag || i >= (psy ? 1u : 2u)) {
-		memcpy(out, row, width * sizeof(*out));
-		return;
-	}
-
-	const int16_t *old = prev + (i + (psy ? 16 : 32)) * stride;
-
-	for (unsigned int x = 0; x < width; x++) {
-		int g;
-
-		if (psy)
-			g = old[x] * 23 + row[x] * 22;
-		else if (i == 0)
-			g = old[x] * 27 + row[x] * 17;
-		else
-			g = old[x] * 17 + row[x] * 27;
-		out[x] = clip3(grain_min, grain_max, round2(g, 5));
-	}
+	for (unsigned int x = 0; x < n; x++)
+		cur[x] = clip3(grain_min, grain_max,
+			       round2(old[x] * w_old + cur[x] * w_cur, 5));
 }
 
-static inline int load(const uint8_t *row, size_t x, bool p010)
-{
-	if (p010)
-		return ((const uint16_t *)row)[x] >> 6;
-	return row[x];
-}
-
-static inline void store(uint8_t *row, size_t x, int v, bool p010)
-{
-	if (p010)
-		((uint16_t *)row)[x] = (uint16_t)(v << 6);
-	else
-		row[x] = (uint8_t)v;
-}
-
+/* What the blend needs of the parameters. */
 struct blend {
-	unsigned int bit_depth;
-	unsigned int scaling_shift;
-	int min_value, max_luma, max_chroma;
+	unsigned int shift;		/* ScalingShift */
+	int max_sample;
+	int min_luma, max_luma;
+	/* Cb's and Cr's clipping range: the whole range for a plane without
+	 * noise, whose scaling is 0 and samples then stay as they are. */
+	int min_chroma[2], max_chroma[2];
+	/* (cb|cr)_luma_mult - 128, (cb|cr)_mult - 128, the scaled offsets */
+	int luma_mult[2], mult[2], offset[2];
+	bool from_luma;			/* chroma_scaling_from_luma */
 };
 
-/* The last step of section 7.18.3.5 for one luma row. */
+#ifndef GRAIN_NEON
+/* The last step of section 7.18.3.5 for one luma row: luma_out from
+ * luma_in and noise[ 0 ], w samples (and maybe some past them). */
 static inline __attribute__((always_inline)) void
-blend_luma_row(const struct av1_grain_state *state,
-	       const struct av1_grain_params *p, const struct blend *b,
-	       const uint8_t *src, uint8_t *dst, unsigned int w, bool p010)
+blend_luma_c(const struct av1_grain_state *state, const struct blend *b,
+	     unsigned int w, bool p010)
 {
-	const int16_t *noise = state->noise[0];
-	const int16_t *scale = state->scale[0];
+	const int16_t *restrict noise = state->noise[0];
+	const uint8_t *restrict scale = state->scale[0];
+	uint8_t *restrict scaling = state->scaling[0];
+	int round = 1 << (b->shift - 1);
 
-	if (p->num_y_points == 0) {
-		memcpy(dst, src, (size_t)w << p010);
-		return;
-	}
+	if (p010) {
+		const uint16_t *restrict in = (const uint16_t *)state->luma_in;
+		uint16_t *restrict out = (uint16_t *)state->luma_out;
 
-	for (unsigned int x = 0; x < w; x++) {
-		int orig = load(src, x, p010);
-		int n = round2(scale[orig] * noise[x], b->scaling_shift);
+		for (unsigned int x = 0; x < w; x++)
+			scaling[x] = scale[in[x] >> 6];
+		for (unsigned int x = 0; x < w; x++) {
+			int v = (in[x] >> 6) + ((scaling[x] * noise[x] + round) >> b->shift);
 
-		store(dst, x, clip3(b->min_value, b->max_luma, orig + n), p010);
+			out[x] = clip3(b->min_luma, b->max_luma, v) << 6;
+		}
+	} else {
+		const uint8_t *restrict in = state->luma_in;
+		uint8_t *restrict out = state->luma_out;
+
+		for (unsigned int x = 0; x < w; x++)
+			scaling[x] = scale[in[x]];
+		for (unsigned int x = 0; x < w; x++) {
+			int v = in[x] + ((scaling[x] * noise[x] + round) >> b->shift);
+
+			out[x] = clip3(b->min_luma, b->max_luma, v);
+		}
 	}
 }
 
-/* The same for one row of the interleaved chroma, from the luma row it
- * sits on as decoded (without grain). */
+/* The same for a row of the interleaved chroma (chroma_in to chroma_out,
+ * cw = (w + 1) / 2 pairs), from the luma row it sits on as decoded
+ * (luma_in, with the last sample of an odd width repeated past it). */
 static inline __attribute__((always_inline)) void
-blend_chroma_row(const struct av1_grain_state *state,
-		 const struct av1_grain_params *p, const struct blend *b,
-		 const uint8_t *luma, const uint8_t *src, uint8_t *dst,
-		 unsigned int w, bool p010)
+blend_chroma_c(const struct av1_grain_state *state, const struct blend *b,
+	       unsigned int w, bool p010)
 {
-	unsigned int subx = p->subsampling_x;
-	unsigned int chroma_w = (w + subx) >> subx;
-	bool do_cb = p->num_cb_points > 0 || p->chroma_scaling_from_luma;
-	bool do_cr = p->num_cr_points > 0 || p->chroma_scaling_from_luma;
-	int max_sample = (1 << b->bit_depth) - 1;
-	int offset_scale = 1 << (b->bit_depth - 8);
+	unsigned int cw = (w + 1) >> 1;
+	uint16_t *restrict average = state->average;
+	uint16_t *restrict m0 = state->merged[0], *restrict m1 = state->merged[1];
+	uint8_t *restrict s0 = state->scaling[0], *restrict s1 = state->scaling[1];
+	const int16_t *restrict n0 = state->noise[1], *restrict n1 = state->noise[2];
+	int round = 1 << (b->shift - 1);
 
-	for (unsigned int x = 0; x < chroma_w; x++) {
-		unsigned int luma_x = x << subx;
-		unsigned int luma_next_x = luma_x + 1 < w ? luma_x + 1 : w - 1;
-		int average_luma;
-		int u = load(src, 2 * x, p010);
-		int v = load(src, 2 * x + 1, p010);
+	if (p010) {
+		const uint16_t *restrict luma = (const uint16_t *)state->luma_in;
 
-		if (subx)
-			average_luma = round2(load(luma, luma_x, p010) +
-					      load(luma, luma_next_x, p010), 1);
-		else
-			average_luma = load(luma, luma_x, p010);
+		for (unsigned int x = 0; x < cw; x++)
+			average[x] = ((luma[2 * x] >> 6) + (luma[2 * x + 1] >> 6) + 1) >> 1;
+	} else {
+		const uint8_t *restrict luma = state->luma_in;
 
-		if (do_cb) {
-			int merged, n;
+		for (unsigned int x = 0; x < cw; x++)
+			average[x] = (luma[2 * x] + luma[2 * x + 1] + 1) >> 1;
+	}
 
-			if (p->chroma_scaling_from_luma) {
-				merged = average_luma;
-			} else {
-				int combined = average_luma * (p->cb_luma_mult - 128) +
-					       u * (p->cb_mult - 128);
+	if (b->from_luma) {
+		m0 = m1 = average;
+	} else if (p010) {
+		const uint16_t *restrict in = (const uint16_t *)state->chroma_in;
 
-				merged = clip3(0, max_sample, (combined >> 6) +
-					       (p->cb_offset - 256) * offset_scale);
-			}
-			n = round2(state->scale[1][merged] * state->noise[1][x],
-				   b->scaling_shift);
-			u = clip3(b->min_value, b->max_chroma, u + n);
+		for (unsigned int x = 0; x < cw; x++) {
+			int a = average[x], u = in[2 * x] >> 6, v = in[2 * x + 1] >> 6;
+
+			m0[x] = clip3(0, b->max_sample, ((a * b->luma_mult[0] + u * b->mult[0]) >> 6) +
+				      b->offset[0]);
+			m1[x] = clip3(0, b->max_sample, ((a * b->luma_mult[1] + v * b->mult[1]) >> 6) +
+				      b->offset[1]);
 		}
+	} else {
+		const uint8_t *restrict in = state->chroma_in;
 
-		if (do_cr) {
-			int merged, n;
+		for (unsigned int x = 0; x < cw; x++) {
+			int a = average[x], u = in[2 * x], v = in[2 * x + 1];
 
-			if (p->chroma_scaling_from_luma) {
-				merged = average_luma;
-			} else {
-				int combined = average_luma * (p->cr_luma_mult - 128) +
-					       v * (p->cr_mult - 128);
-
-				merged = clip3(0, max_sample, (combined >> 6) +
-					       (p->cr_offset - 256) * offset_scale);
-			}
-			n = round2(state->scale[2][merged] * state->noise[2][x],
-				   b->scaling_shift);
-			v = clip3(b->min_value, b->max_chroma, v + n);
+			m0[x] = clip3(0, b->max_sample, ((a * b->luma_mult[0] + u * b->mult[0]) >> 6) +
+				      b->offset[0]);
+			m1[x] = clip3(0, b->max_sample, ((a * b->luma_mult[1] + v * b->mult[1]) >> 6) +
+				      b->offset[1]);
 		}
+	}
 
-		store(dst, 2 * x, u, p010);
-		store(dst, 2 * x + 1, v, p010);
+	for (unsigned int x = 0; x < cw; x++) {
+		s0[x] = state->scale[1][m0[x]];
+		s1[x] = state->scale[2][m1[x]];
+	}
+
+	if (p010) {
+		const uint16_t *restrict in = (const uint16_t *)state->chroma_in;
+		uint16_t *restrict out = (uint16_t *)state->chroma_out;
+
+		for (unsigned int x = 0; x < cw; x++) {
+			int u = (in[2 * x] >> 6) + ((s0[x] * n0[x] + round) >> b->shift);
+			int v = (in[2 * x + 1] >> 6) + ((s1[x] * n1[x] + round) >> b->shift);
+
+			out[2 * x] = clip3(b->min_chroma[0], b->max_chroma[0], u) << 6;
+			out[2 * x + 1] = clip3(b->min_chroma[1], b->max_chroma[1], v) << 6;
+		}
+	} else {
+		const uint8_t *restrict in = state->chroma_in;
+		uint8_t *restrict out = state->chroma_out;
+
+		for (unsigned int x = 0; x < cw; x++) {
+			int u = in[2 * x] + ((s0[x] * n0[x] + round) >> b->shift);
+			int v = in[2 * x + 1] + ((s1[x] * n1[x] + round) >> b->shift);
+
+			out[2 * x] = clip3(b->min_chroma[0], b->max_chroma[0], u);
+			out[2 * x + 1] = clip3(b->min_chroma[1], b->max_chroma[1], v);
+		}
+	}
+}
+
+#else /* GRAIN_NEON */
+/*
+ * NEON. Two identities carry the passes:
+ *
+ * - Round2(scale * noise, ScalingShift) is SQRDMULH(noise, scale <<
+ *   (15 - ScalingShift)): that gives (2 * noise * (scale << k) + (1 << 15))
+ *   >> 16 with k = 15 - ScalingShift, the same floor division, in 16-bit
+ *   lanes (scale << k stays below 1 << 15, and no saturation happens).
+ * - An 8-bit scaling lookup of 256 entries is four TBL/TBX of 64 bytes
+ *   each, the table held in sixteen registers. Ten bits index 1024
+ *   entries, looked up one at a time (a plain loop).
+ */
+
+/* scale << (15 - shift) for 8 lookups. */
+static inline int16x8_t scale_factor(uint8x8_t scale, int16x8_t k)
+{
+	return vreinterpretq_s16_u16(vshlq_u16(vmovl_u8(scale), k));
+}
+
+/* 16 lookups in a 256-entry table. */
+static inline uint8x16_t lookup256(const uint8x16x4_t t[4], uint8x16_t i)
+{
+	uint8x16_t k64 = vdupq_n_u8(64);
+	uint8x16_t i1 = vsubq_u8(i, k64), i2 = vsubq_u8(i1, k64), i3 = vsubq_u8(i2, k64);
+	uint8x16_t r = vqtbl4q_u8(t[0], i);
+
+	r = vqtbx4q_u8(r, t[1], i1);
+	r = vqtbx4q_u8(r, t[2], i2);
+	return vqtbx4q_u8(r, t[3], i3);
+}
+
+static inline void load_table(uint8x16x4_t t[4], const uint8_t *table)
+{
+	for (int i = 0; i < 4; i++)
+		t[i] = vld1q_u8_x4(table + 64 * i);
+}
+
+static void blend_luma_neon8(const struct av1_grain_state *state,
+			     const struct blend *b, unsigned int w)
+{
+	const uint8_t *in = state->luma_in;
+	uint8_t *out = state->luma_out;
+	const int16_t *noise = state->noise[0];
+	int16x8_t k = vdupq_n_s16(15 - b->shift);
+	uint8x16_t lo = vdupq_n_u8(b->min_luma), hi = vdupq_n_u8(b->max_luma);
+	uint8x16x4_t t[4];
+
+	load_table(t, state->scale[0]);
+
+	for (unsigned int x = 0; x < w; x += 16) {
+		uint8x16_t s = vld1q_u8(in + x);
+		uint8x16_t sc = lookup256(t, s);
+		int16x8_t n0 = vqrdmulhq_s16(vld1q_s16(noise + x),
+					     scale_factor(vget_low_u8(sc), k));
+		int16x8_t n1 = vqrdmulhq_s16(vld1q_s16(noise + x + 8),
+					     scale_factor(vget_high_u8(sc), k));
+		/* sample + noise, exact in 16 bits */
+		int16x8_t v0 = vreinterpretq_s16_u16(vaddw_u8(vreinterpretq_u16_s16(n0),
+							      vget_low_u8(s)));
+		int16x8_t v1 = vreinterpretq_s16_u16(vaddw_high_u8(vreinterpretq_u16_s16(n1), s));
+		uint8x16_t r = vcombine_u8(vqmovun_s16(v0), vqmovun_s16(v1));
+
+		vst1q_u8(out + x, vminq_u8(vmaxq_u8(r, lo), hi));
+	}
+}
+
+static void blend_luma_neon10(const struct av1_grain_state *state,
+			      const struct blend *b, unsigned int w)
+{
+	const uint16_t *in = (const uint16_t *)state->luma_in;
+	uint16_t *out = (uint16_t *)state->luma_out;
+	const int16_t *noise = state->noise[0];
+	const uint8_t *scale = state->scale[0];
+	uint8_t *scaling = state->scaling[0];
+	int16x8_t k = vdupq_n_s16(15 - b->shift);
+	int16x8_t lo = vdupq_n_s16(b->min_luma), hi = vdupq_n_s16(b->max_luma);
+
+	for (unsigned int x = 0; x < w; x++)
+		scaling[x] = scale[in[x] >> 6];
+
+	for (unsigned int x = 0; x < w; x += 8) {
+		int16x8_t s = vreinterpretq_s16_u16(vshrq_n_u16(vld1q_u16(in + x), 6));
+		int16x8_t n = vqrdmulhq_s16(vld1q_s16(noise + x),
+					    scale_factor(vld1_u8(scaling + x), k));
+		int16x8_t v = vminq_s16(vmaxq_s16(vaddq_s16(s, n), lo), hi);
+
+		vst1q_u16(out + x, vshlq_n_u16(vreinterpretq_u16_s16(v), 6));
 	}
 }
 
 /*
- * The add noise synthesis process, section 7.18.3.5, stripe by stripe, for
- * 4:2:0 (av1_grain_supported()): each chroma row with the luma row it sits
- * on, whose source samples it reads.
+ * Chroma at 8 bits: the merged values (the scaling's index) of 16 pairs at
+ * a time into scaling[ 0 ] and [ 1 ], each looked up there in its plane's
+ * table, then the noise added.
+ */
+static void blend_chroma_neon8(const struct av1_grain_state *state,
+			       const struct blend *b, unsigned int w)
+{
+	unsigned int cw = (w + 1) >> 1;
+	const uint8_t *luma = state->luma_in;
+	const uint8_t *in = state->chroma_in;
+	uint8_t *out = state->chroma_out;
+	uint8_t *s0 = state->scaling[0], *s1 = state->scaling[1];
+	const int16_t *n0 = state->noise[1], *n1 = state->noise[2];
+	int16x8_t k = vdupq_n_s16(15 - b->shift);
+	uint8x16x4_t t[4];
+
+	if (b->from_luma) {
+		for (unsigned int x = 0; x < cw; x += 16) {
+			uint8x16x2_t l = vld2q_u8(luma + 2 * x);
+
+			vst1q_u8(s0 + x, vrhaddq_u8(l.val[0], l.val[1]));
+		}
+		/* Both planes look up the luma points' table. */
+		load_table(t, state->scale[1]);
+		for (unsigned int x = 0; x < cw; x += 16)
+			vst1q_u8(s0 + x, lookup256(t, vld1q_u8(s0 + x)));
+		s1 = s0;
+	} else {
+		int16x8_t lm0 = vdupq_n_s16(b->luma_mult[0]), m0 = vdupq_n_s16(b->mult[0]);
+		int16x8_t lm1 = vdupq_n_s16(b->luma_mult[1]), m1 = vdupq_n_s16(b->mult[1]);
+		int16x8_t o0 = vdupq_n_s16(b->offset[0]), o1 = vdupq_n_s16(b->offset[1]);
+
+		for (unsigned int x = 0; x < cw; x += 16) {
+			uint8x16x2_t l = vld2q_u8(luma + 2 * x);
+			uint8x16x2_t uv = vld2q_u8(in + 2 * x);
+			uint8x16_t a = vrhaddq_u8(l.val[0], l.val[1]);
+			int16x8_t al = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(a)));
+			int16x8_t ah = vreinterpretq_s16_u16(vmovl_high_u8(a));
+			int16x8_t ul = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(uv.val[0])));
+			int16x8_t uh = vreinterpretq_s16_u16(vmovl_high_u8(uv.val[0]));
+			int16x8_t vl = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(uv.val[1])));
+			int16x8_t vh = vreinterpretq_s16_u16(vmovl_high_u8(uv.val[1]));
+			/*
+			 * (a * luma_mult + u * mult) >> 6: each product fits
+			 * 16 bits (255 * 128), their sum does not; SHADD
+			 * halves the sum without losing it, and >> 5 more
+			 * floors as one >> 6 would.
+			 */
+			int16x8_t c0l = vhaddq_s16(vmulq_s16(al, lm0), vmulq_s16(ul, m0));
+			int16x8_t c0h = vhaddq_s16(vmulq_s16(ah, lm0), vmulq_s16(uh, m0));
+			int16x8_t c1l = vhaddq_s16(vmulq_s16(al, lm1), vmulq_s16(vl, m1));
+			int16x8_t c1h = vhaddq_s16(vmulq_s16(ah, lm1), vmulq_s16(vh, m1));
+
+			/* + offset, clipped to 0..255 by the narrowing */
+			vst1q_u8(s0 + x, vcombine_u8(vqmovun_s16(vsraq_n_s16(o0, c0l, 5)),
+						     vqmovun_s16(vsraq_n_s16(o0, c0h, 5))));
+			vst1q_u8(s1 + x, vcombine_u8(vqmovun_s16(vsraq_n_s16(o1, c1l, 5)),
+						     vqmovun_s16(vsraq_n_s16(o1, c1h, 5))));
+		}
+		load_table(t, state->scale[1]);
+		for (unsigned int x = 0; x < cw; x += 16)
+			vst1q_u8(s0 + x, lookup256(t, vld1q_u8(s0 + x)));
+		load_table(t, state->scale[2]);
+		for (unsigned int x = 0; x < cw; x += 16)
+			vst1q_u8(s1 + x, lookup256(t, vld1q_u8(s1 + x)));
+	}
+
+	uint8x16_t lo0 = vdupq_n_u8(b->min_chroma[0]), hi0 = vdupq_n_u8(b->max_chroma[0]);
+	uint8x16_t lo1 = vdupq_n_u8(b->min_chroma[1]), hi1 = vdupq_n_u8(b->max_chroma[1]);
+
+	for (unsigned int x = 0; x < cw; x += 16) {
+		uint8x16x2_t uv = vld2q_u8(in + 2 * x);
+		uint8x16_t sc0 = vld1q_u8(s0 + x), sc1 = vld1q_u8(s1 + x);
+		int16x8_t u0 = vqrdmulhq_s16(vld1q_s16(n0 + x), scale_factor(vget_low_u8(sc0), k));
+		int16x8_t u1 = vqrdmulhq_s16(vld1q_s16(n0 + x + 8), scale_factor(vget_high_u8(sc0), k));
+		int16x8_t v0 = vqrdmulhq_s16(vld1q_s16(n1 + x), scale_factor(vget_low_u8(sc1), k));
+		int16x8_t v1 = vqrdmulhq_s16(vld1q_s16(n1 + x + 8), scale_factor(vget_high_u8(sc1), k));
+		uint8x16x2_t r;
+
+		u0 = vreinterpretq_s16_u16(vaddw_u8(vreinterpretq_u16_s16(u0), vget_low_u8(uv.val[0])));
+		u1 = vreinterpretq_s16_u16(vaddw_high_u8(vreinterpretq_u16_s16(u1), uv.val[0]));
+		v0 = vreinterpretq_s16_u16(vaddw_u8(vreinterpretq_u16_s16(v0), vget_low_u8(uv.val[1])));
+		v1 = vreinterpretq_s16_u16(vaddw_high_u8(vreinterpretq_u16_s16(v1), uv.val[1]));
+		r.val[0] = vminq_u8(vmaxq_u8(vcombine_u8(vqmovun_s16(u0), vqmovun_s16(u1)), lo0), hi0);
+		r.val[1] = vminq_u8(vmaxq_u8(vcombine_u8(vqmovun_s16(v0), vqmovun_s16(v1)), lo1), hi1);
+		vst2q_u8(out + 2 * x, r);
+	}
+}
+
+/*
+ * Chroma at 10 bits: the merged values of 8 pairs at a time (in 32 bits:
+ * 1023 * 128 does not fit 16) into merged[ 0 ] and [ 1 ], looked up one at
+ * a time, then the noise added.
+ */
+static void blend_chroma_neon10(const struct av1_grain_state *state,
+				const struct blend *b, unsigned int w)
+{
+	unsigned int cw = (w + 1) >> 1;
+	const uint16_t *luma = (const uint16_t *)state->luma_in;
+	const uint16_t *in = (const uint16_t *)state->chroma_in;
+	uint16_t *out = (uint16_t *)state->chroma_out;
+	uint16_t *m0 = state->merged[0], *m1 = state->merged[1];
+	uint8_t *s0 = state->scaling[0], *s1 = state->scaling[1];
+	const int16_t *n0 = state->noise[1], *n1 = state->noise[2];
+	int16x8_t k = vdupq_n_s16(15 - b->shift);
+
+	if (b->from_luma) {
+		for (unsigned int x = 0; x < cw; x += 8) {
+			uint16x8x2_t l = vld2q_u16(luma + 2 * x);
+
+			vst1q_u16(m0 + x, vrhaddq_u16(vshrq_n_u16(l.val[0], 6),
+						      vshrq_n_u16(l.val[1], 6)));
+		}
+		for (unsigned int x = 0; x < cw; x++)
+			s0[x] = state->scale[1][m0[x]];
+		s1 = s0;
+	} else {
+		int16x4_t lm0 = vdup_n_s16(b->luma_mult[0]), mu0 = vdup_n_s16(b->mult[0]);
+		int16x4_t lm1 = vdup_n_s16(b->luma_mult[1]), mu1 = vdup_n_s16(b->mult[1]);
+		int16x8_t o0 = vdupq_n_s16(b->offset[0]), o1 = vdupq_n_s16(b->offset[1]);
+		int16x8_t zero = vdupq_n_s16(0), max = vdupq_n_s16(b->max_sample);
+
+		for (unsigned int x = 0; x < cw; x += 8) {
+			uint16x8x2_t l = vld2q_u16(luma + 2 * x);
+			uint16x8x2_t uv = vld2q_u16(in + 2 * x);
+			int16x8_t a = vreinterpretq_s16_u16(vrhaddq_u16(vshrq_n_u16(l.val[0], 6),
+									vshrq_n_u16(l.val[1], 6)));
+			int16x8_t u = vreinterpretq_s16_u16(vshrq_n_u16(uv.val[0], 6));
+			int16x8_t v = vreinterpretq_s16_u16(vshrq_n_u16(uv.val[1], 6));
+			int32x4_t c0l = vmlal_s16(vmull_s16(vget_low_s16(a), lm0), vget_low_s16(u), mu0);
+			int32x4_t c0h = vmlal_s16(vmull_s16(vget_high_s16(a), lm0), vget_high_s16(u), mu0);
+			int32x4_t c1l = vmlal_s16(vmull_s16(vget_low_s16(a), lm1), vget_low_s16(v), mu1);
+			int32x4_t c1h = vmlal_s16(vmull_s16(vget_high_s16(a), lm1), vget_high_s16(v), mu1);
+			/* >> 6 fits 16 bits (1023 * 128 * 2 >> 6), then the
+			 * offset and the clip to the sample range */
+			int16x8_t r0 = vaddq_s16(vcombine_s16(vshrn_n_s32(c0l, 6), vshrn_n_s32(c0h, 6)), o0);
+			int16x8_t r1 = vaddq_s16(vcombine_s16(vshrn_n_s32(c1l, 6), vshrn_n_s32(c1h, 6)), o1);
+
+			vst1q_u16(m0 + x, vreinterpretq_u16_s16(vminq_s16(vmaxq_s16(r0, zero), max)));
+			vst1q_u16(m1 + x, vreinterpretq_u16_s16(vminq_s16(vmaxq_s16(r1, zero), max)));
+		}
+		for (unsigned int x = 0; x < cw; x++) {
+			s0[x] = state->scale[1][m0[x]];
+			s1[x] = state->scale[2][m1[x]];
+		}
+	}
+
+	int16x8_t lo0 = vdupq_n_s16(b->min_chroma[0]), hi0 = vdupq_n_s16(b->max_chroma[0]);
+	int16x8_t lo1 = vdupq_n_s16(b->min_chroma[1]), hi1 = vdupq_n_s16(b->max_chroma[1]);
+
+	for (unsigned int x = 0; x < cw; x += 8) {
+		uint16x8x2_t uv = vld2q_u16(in + 2 * x);
+		int16x8_t u = vreinterpretq_s16_u16(vshrq_n_u16(uv.val[0], 6));
+		int16x8_t v = vreinterpretq_s16_u16(vshrq_n_u16(uv.val[1], 6));
+		int16x8_t nu = vqrdmulhq_s16(vld1q_s16(n0 + x), scale_factor(vld1_u8(s0 + x), k));
+		int16x8_t nv = vqrdmulhq_s16(vld1q_s16(n1 + x), scale_factor(vld1_u8(s1 + x), k));
+		uint16x8x2_t r;
+
+		u = vminq_s16(vmaxq_s16(vaddq_s16(u, nu), lo0), hi0);
+		v = vminq_s16(vmaxq_s16(vaddq_s16(v, nv), lo1), hi1);
+		r.val[0] = vshlq_n_u16(vreinterpretq_u16_s16(u), 6);
+		r.val[1] = vshlq_n_u16(vreinterpretq_u16_s16(v), 6);
+		vst2q_u16(out + 2 * x, r);
+	}
+}
+#endif /* GRAIN_NEON */
+
+static void blend_luma(const struct av1_grain_state *state,
+		       const struct blend *b, unsigned int w, bool p010)
+{
+#ifdef GRAIN_NEON
+	if (p010)
+		blend_luma_neon10(state, b, w);
+	else
+		blend_luma_neon8(state, b, w);
+#else
+	if (p010)
+		blend_luma_c(state, b, w, true);
+	else
+		blend_luma_c(state, b, w, false);
+#endif
+}
+
+static void blend_chroma(const struct av1_grain_state *state,
+			 const struct blend *b, unsigned int w, bool p010)
+{
+#ifdef GRAIN_NEON
+	if (p010)
+		blend_chroma_neon10(state, b, w);
+	else
+		blend_chroma_neon8(state, b, w);
+#else
+	if (p010)
+		blend_chroma_c(state, b, w, true);
+	else
+		blend_chroma_c(state, b, w, false);
+#endif
+}
+
+/* A chroma row, the average luma of an odd width's last pair taken from
+ * its one luma sample: that sample repeated past it while the row blends
+ * (the luma row buffer's own sample there goes back after). */
+static void blend_chroma_row(const struct av1_grain_state *state,
+			     const struct blend *b, unsigned int w, bool p010)
+{
+	uint8_t *past = state->luma_in + ((size_t)w << p010);
+	uint8_t kept[2];
+
+	if (!(w & 1)) {
+		blend_chroma(state, b, w, p010);
+		return;
+	}
+	memcpy(kept, past, (size_t)1 << p010);
+	memcpy(past, past - ((size_t)1 << p010), (size_t)1 << p010);
+	blend_chroma(state, b, w, p010);
+	memcpy(past, kept, (size_t)1 << p010);
+}
+
+/*
+ * Write a row of n bytes from buf into the picture at dst. A cacheable
+ * destination's whole 64-byte lines are zeroed by DC ZVA first, which
+ * allocates them in the cache without reading them from memory; memcpy()
+ * then overwrites every byte of them.
+ */
+static void write_row(const struct av1_grain_state *state, uint8_t *dst,
+		      const uint8_t *buf, size_t n, bool claim)
+{
+#ifdef __aarch64__
+	if (claim && state->zva) {
+		uintptr_t line = ((uintptr_t)dst + 63) & ~(uintptr_t)63;
+		uintptr_t end = ((uintptr_t)dst + n) & ~(uintptr_t)63;
+
+		for (; line < end; line += 64)
+			__asm__ volatile ("dc zva, %0" : : "r" (line) : "memory");
+	}
+#else
+	(void)state;
+	(void)claim;
+#endif
+	memcpy(dst, buf, n);
+}
+
+/*
+ * The add noise synthesis process, section 7.18.3.5, row by row, for 4:2:0
+ * (av1_grain_supported()): each chroma row with the luma row it sits on,
+ * whose source samples it reads. Every row is written whole: past the
+ * picture, the source's bytes.
  */
 static void add_noise(struct av1_grain_state *state,
 		      const struct av1_grain_params *p,
@@ -763,73 +1126,101 @@ static void add_noise(struct av1_grain_state *state,
 	bool p010 = p->bit_depth > 8;
 	size_t luma_bytes = (size_t)w << p010;
 	size_t chroma_bytes = ((size_t)chroma_w * 2) << p010;
+	size_t luma_pitch = dst->luma_pitch, chroma_pitch = dst->chroma_pitch;
+	bool luma_noise = p->num_y_points > 0;
+	bool do_cb = p->num_cb_points > 0 || p->chroma_scaling_from_luma;
+	bool do_cr = p->num_cr_points > 0 || p->chroma_scaling_from_luma;
+	bool chroma_noise = planes > 1 && (do_cb || do_cr);
+	bool overlap = p->overlap_flag;
+	int offset_scale = 1 << (p->bit_depth - 8);
 	struct blend b = {
-		.bit_depth = p->bit_depth,
-		.scaling_shift = p->grain_scaling_minus_8 + 8,
+		.shift = p->grain_scaling_minus_8 + 8,
+		.max_sample = (1 << p->bit_depth) - 1,
+		.luma_mult = { p->cb_luma_mult - 128, p->cr_luma_mult - 128 },
+		.mult = { p->cb_mult - 128, p->cr_mult - 128 },
+		.offset = { (p->cb_offset - 256) * offset_scale,
+			    (p->cr_offset - 256) * offset_scale },
+		.from_luma = p->chroma_scaling_from_luma,
 	};
+	int max_chroma;
 
 	if (p->clip_to_restricted_range) {
-		b.min_value = 16 << (p->bit_depth - 8);
+		b.min_luma = 16 << (p->bit_depth - 8);
 		b.max_luma = 235 << (p->bit_depth - 8);
-		b.max_chroma = p->mc_identity ? b.max_luma :
-						240 << (p->bit_depth - 8);
+		max_chroma = p->mc_identity ? b.max_luma : 240 << (p->bit_depth - 8);
 	} else {
-		b.min_value = 0;
-		b.max_luma = (256 << (p->bit_depth - 8)) - 1;
-		b.max_chroma = b.max_luma;
+		b.min_luma = 0;
+		b.max_luma = b.max_sample;
+		max_chroma = b.max_sample;
 	}
+	b.min_chroma[0] = do_cb ? b.min_luma : 0;
+	b.max_chroma[0] = do_cb ? max_chroma : b.max_sample;
+	b.min_chroma[1] = do_cr ? b.min_luma : 0;
+	b.max_chroma[1] = do_cr ? max_chroma : b.max_sample;
 
 	for (unsigned int s = 0; s < stripes; s++) {
-		int16_t *const *cur = state->stripe[s & 1];
-		int16_t *const *prev = s ? state->stripe[(s - 1) & 1] : NULL;
+		const uint8_t *cur = state->offsets[s & 1];
+		const uint8_t *prev = state->offsets[(s & 1) ^ 1];
+		bool top = overlap && s > 0;
 
-		build_stripe(state, p, state->stripe[s & 1], s, blocks, planes,
-			     grain_min, grain_max);
+		stripe_offsets(state, p, s, state->offsets[s & 1], blocks);
 
 		for (unsigned int i = 0; i < 32 && 32 * s + i < h; i++) {
 			unsigned int y = 32 * s + i;
+			uint8_t *out = dst->luma + y * luma_pitch;
 
-			memcpy(state->luma_in, src->luma + y * src->luma_pitch,
-			       luma_bytes);
+			memcpy(state->luma_in, src->luma + y * src->luma_pitch, luma_pitch);
 
 			/* Chroma row y / 2 sits on luma row y. */
 			if (!(i & 1)) {
-				const uint8_t *in = src->chroma + (y / 2) * src->chroma_pitch;
-				uint8_t *out = dst->chroma + (y / 2) * dst->chroma_pitch;
+				uint8_t *cout = dst->chroma + (y / 2) * chroma_pitch;
+				unsigned int ci = i / 2;
 
-				/* With one plane (mono_chrome) the chroma
-				 * stays as decoded. */
-				if (planes == 1) {
-					memcpy(out, in, chroma_bytes);
+				memcpy(state->chroma_in, src->chroma + (y / 2) * src->chroma_pitch,
+				       chroma_pitch);
+				if (!chroma_noise) {
+					/* mono_chrome, or no noise for either: the row as decoded */
+					write_row(state, cout, state->chroma_in, chroma_pitch,
+						  dst->cacheable);
 				} else {
-					memcpy(state->chroma_in, in, chroma_bytes);
-					for (unsigned int plane = 1; plane < 3; plane++)
-						noise_row(state, p, plane, cur[plane],
-							  prev ? prev[plane] : NULL,
-							  i / 2, chroma_w, grain_min,
-							  grain_max);
-					if (p010)
-						blend_chroma_row(state, p, &b, state->luma_in,
-								 state->chroma_in,
-								 state->chroma_out, w, true);
-					else
-						blend_chroma_row(state, p, &b, state->luma_in,
-								 state->chroma_in,
-								 state->chroma_out, w, false);
-					memcpy(out, state->chroma_out, chroma_bytes);
+					stripe_row(state->noise[1], state->cb_grain, cur, blocks, ci,
+						   true, overlap, grain_min, grain_max);
+					stripe_row(state->noise[2], state->cr_grain, cur, blocks, ci,
+						   true, overlap, grain_min, grain_max);
+					if (top && ci == 0) {
+						stripe_row(state->above, state->cb_grain, prev, blocks, 16,
+							   true, overlap, grain_min, grain_max);
+						blend_rows(state->noise[1], state->above, chroma_w, 23, 22,
+							   grain_min, grain_max);
+						stripe_row(state->above, state->cr_grain, prev, blocks, 16,
+							   true, overlap, grain_min, grain_max);
+						blend_rows(state->noise[2], state->above, chroma_w, 23, 22,
+							   grain_min, grain_max);
+					}
+					blend_chroma_row(state, &b, w, p010);
+					memcpy(state->chroma_out + chroma_bytes,
+					       state->chroma_in + chroma_bytes, chroma_pitch - chroma_bytes);
+					write_row(state, cout, state->chroma_out, chroma_pitch,
+						  dst->cacheable);
 				}
 			}
 
-			noise_row(state, p, 0, cur[0], prev ? prev[0] : NULL, i, w,
-				  grain_min, grain_max);
-			if (p010)
-				blend_luma_row(state, p, &b, state->luma_in,
-					       state->luma_out, w, true);
-			else
-				blend_luma_row(state, p, &b, state->luma_in,
-					       state->luma_out, w, false);
-			memcpy(dst->luma + y * dst->luma_pitch, state->luma_out,
-			       luma_bytes);
+			if (!luma_noise) {
+				write_row(state, out, state->luma_in, luma_pitch, dst->cacheable);
+				continue;
+			}
+			stripe_row(state->noise[0], state->luma_grain, cur, blocks, i, false,
+				   overlap, grain_min, grain_max);
+			if (top && i < 2) {
+				stripe_row(state->above, state->luma_grain, prev, blocks, 32 + i,
+					   false, overlap, grain_min, grain_max);
+				blend_rows(state->noise[0], state->above, w, i ? 17 : 27,
+					   i ? 27 : 17, grain_min, grain_max);
+			}
+			blend_luma(state, &b, w, p010);
+			memcpy(state->luma_out + luma_bytes, state->luma_in + luma_bytes,
+			       luma_pitch - luma_bytes);
+			write_row(state, out, state->luma_out, luma_pitch, dst->cacheable);
 		}
 	}
 }
@@ -842,12 +1233,18 @@ int av1_grain_apply(struct av1_grain_state *state,
 {
 	unsigned int planes = p->mono_chrome ? 1 : 3;
 	unsigned int blocks = ((w + 1) / 2 + 15) / 16;
+	size_t sample = p->bit_depth > 8 ? 2 : 1;
 	int grain_center, grain_min, grain_max;
 
 	if (!w || !h || !av1_grain_supported(p))
 		return -1;
+	if (src->luma_pitch != dst->luma_pitch ||
+	    src->chroma_pitch != dst->chroma_pitch ||
+	    w * sample > dst->luma_pitch ||
+	    (size_t)(w + 1) / 2 * 2 * sample > dst->chroma_pitch)
+		return -1;
 
-	if (alloc_stripes(state, p, w, blocks, planes) < 0)
+	if (alloc_rows(state, blocks, dst->luma_pitch, dst->chroma_pitch) < 0)
 		return -1;
 
 	/* Section 7.18.3.1, steps 1 to 6. */
