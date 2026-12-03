@@ -266,6 +266,10 @@ static void h264_profile_idc(VAProfile profile, uint8_t *profile_idc,
 		*profile_idc = 77;
 		*constraint_set_flags = 0;
 		break;
+	case VAProfileH264High10:
+		*profile_idc = 110;
+		*constraint_set_flags = 0;
+		break;
 	default:
 		*profile_idc = 100;
 		*constraint_set_flags = 0;
@@ -866,13 +870,14 @@ static const VAProfile h264_profiles[] = {
 	VAProfileH264ConstrainedBaseline,
 	VAProfileH264Main,
 	VAProfileH264High,
+	VAProfileH264High10,
 };
 
 const struct v4l2r_codec v4l2r_codec_h264 = {
 	.name = "h264",
 	.pixelformat = V4L2_PIX_FMT_H264_SLICE,
 	.profiles = h264_profiles,
-	.nb_profiles = 3,
+	.nb_profiles = 4,
 	.priv_size = sizeof(struct h264_context),
 	.init = h264_init,
 	.uninit = h264_uninit,

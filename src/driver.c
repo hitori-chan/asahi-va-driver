@@ -137,6 +137,7 @@ const struct v4l2r_codec *v4l2r_codec_for_profile(VAProfile profile)
 unsigned int v4l2r_profile_bit_depth(VAProfile profile)
 {
 	switch (profile) {
+	case VAProfileH264High10:
 	case VAProfileHEVCMain10:
 	case VAProfileVP9Profile2:
 		return 10;
@@ -148,6 +149,7 @@ unsigned int v4l2r_profile_bit_depth(VAProfile profile)
 unsigned int v4l2r_profile_rt_format(VAProfile profile)
 {
 	switch (profile) {
+	case VAProfileH264High10:
 	case VAProfileHEVCMain10:
 	case VAProfileVP9Profile2:
 		return VA_RT_FORMAT_YUV420_10;
