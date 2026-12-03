@@ -266,6 +266,10 @@ static void h264_profile_idc(VAProfile profile, uint8_t *profile_idc,
 		*profile_idc = 77;
 		*constraint_set_flags = 0;
 		break;
+	case VAProfileH264High10:
+		*profile_idc = 110;
+		*constraint_set_flags = 0;
+		break;
 	default:
 		*profile_idc = 100;
 		*constraint_set_flags = 0;
@@ -279,6 +283,7 @@ static void h264_fill_sps_pps(struct v4l2r_context *ctx,
 	struct h264_context *codec = ctx->codec_priv;
 	struct v4l2_ctrl_h264_sps *sps = &codec->sps;
 	struct v4l2_ctrl_h264_pps *pps = &codec->pps;
+	int qp_bias;
 
 	/* The kernel takes a monochrome picture into a linear buffer only,
 	 * its chroma filled by the CPU: no Interchange. */
@@ -318,9 +323,17 @@ static void h264_fill_sps_pps(struct v4l2r_context *ctx,
 	if (pic->seq_fields.bits.direct_8x8_inference_flag)
 		sps->flags |= V4L2_H264_SPS_FLAG_DIRECT_8X8_INFERENCE;
 
+	/* Both are the PPS's syntax elements, as V4L2 takes them (GStreamer
+	 * sends them so), but FFmpeg adds QpBdOffset, 6 a bit past 8, to
+	 * both. pic_init_qs_minus26 tells: it serves SP and SI slices, which
+	 * no High profile has, so encoders leave it at 0. */
+	qp_bias = 6 * pic->bit_depth_luma_minus8;
+	if (pic->pic_init_qs_minus26 <= qp_bias / 2)
+		qp_bias = 0;
+
 	*pps = (struct v4l2_ctrl_h264_pps) {
-		.pic_init_qp_minus26 = pic->pic_init_qp_minus26,
-		.pic_init_qs_minus26 = pic->pic_init_qs_minus26,
+		.pic_init_qp_minus26 = pic->pic_init_qp_minus26 - qp_bias,
+		.pic_init_qs_minus26 = pic->pic_init_qs_minus26 - qp_bias,
 		.chroma_qp_index_offset = pic->chroma_qp_index_offset,
 		.second_chroma_qp_index_offset = pic->second_chroma_qp_index_offset,
 		.weighted_bipred_idc = pic->pic_fields.bits.weighted_bipred_idc,
@@ -871,13 +884,14 @@ static const VAProfile h264_profiles[] = {
 	VAProfileH264ConstrainedBaseline,
 	VAProfileH264Main,
 	VAProfileH264High,
+	VAProfileH264High10,
 };
 
 const struct v4l2r_codec v4l2r_codec_h264 = {
 	.name = "h264",
 	.pixelformat = V4L2_PIX_FMT_H264_SLICE,
 	.profiles = h264_profiles,
-	.nb_profiles = 3,
+	.nb_profiles = 4,
 	.priv_size = sizeof(struct h264_context),
 	.init = h264_init,
 	.uninit = h264_uninit,
