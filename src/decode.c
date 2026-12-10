@@ -26,19 +26,28 @@
 /* Room kept at the tail of the OUTPUT buffer, zeroed before submission. */
 #define V4L2R_BITSTREAM_PADDING	64
 
-uint64_t v4l2r_surface_timestamp(struct v4l2r_driver *drv, VASurfaceID id)
+uint64_t v4l2r_surface_timestamp(struct v4l2r_context *ctx, VASurfaceID id)
 {
-	struct v4l2r_surface *surface = V4L2R_SURFACE_GET(drv, id);
+	struct v4l2r_surface *surface = V4L2R_SURFACE_GET(ctx->drv, id);
 
 	if (!surface || surface->capture_index < 0)
 		return 0;
 
+	/*
+	 * The decoder finds a reference among its own CAPTURE buffers, by the
+	 * timestamp of the frame decoded into it. A picture of another
+	 * session is in none of them, and its index would name one of ours.
+	 */
+	if (surface->ctx != ctx) {
+		v4l2r_trace("surface 0x%08x was decoded in another session: "
+			    "no reference here\n", id);
+		return 0;
+	}
+
 	/* Remember that the frame currently being assembled references this
 	 * CAPTURE buffer, so its reuse can be gated on that frame completing. */
-	if (surface->ctx && surface->ctx->in_picture &&
-	    surface->capture_index < V4L2R_MAX_CAPTURE_BUFFERS)
-		surface->ctx->pic.ref_mask |=
-			UINT64_C(1) << surface->capture_index;
+	if (ctx->in_picture && surface->capture_index < V4L2R_MAX_CAPTURE_BUFFERS)
+		ctx->pic.ref_mask |= UINT64_C(1) << surface->capture_index;
 
 	return v4l2r_capture_index_timestamp(surface->capture_index);
 }

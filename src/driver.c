@@ -773,6 +773,7 @@ VAStatus v4l2r_Terminate(VADriverContextP va_ctx)
 	iter = 0;
 	while (v4l2r_handles_next(&drv->contexts, &iter, &id))
 		v4l2r_DestroyContext(va_ctx, id);
+	v4l2r_context_close_parked(drv);
 
 	iter = 0;
 	while (v4l2r_handles_next(&drv->images, &iter, &id))

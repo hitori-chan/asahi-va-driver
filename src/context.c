@@ -497,6 +497,142 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 	return 0;
 }
 
+/* --- a session kept across contexts --- */
+
+/*
+ * A VP9 stream may change its size at an inter frame, which then predicts
+ * from references of the old size, scaled. FFmpeg makes a new context at
+ * each change of size (ff_get_format(): vaDestroyContext(), then
+ * vaCreateContext() at the new size) and names the old context's surfaces
+ * as the references, as VA-API allows: a surface outlives its context. The
+ * V4L2 stateless decoder finds a reference only among the CAPTURE buffers of
+ * its own instance, by the timestamp of the frame decoded into it, and the
+ * instance keeps the stream's state with them (VP9's saved probability
+ * contexts, the segment map, the last frame's size). So the session of a
+ * destroyed context whose codec allows it is parked, its pictures still bound
+ * to its CAPTURE buffers, and the next decode context of the same profile
+ * whose size fits the session's takes it over: its references are found, and
+ * its pictures go into the session's layout (the decoder takes a frame
+ * smaller than its formats). A context for a larger size cannot: a streaming
+ * instance keeps its formats. It starts a session of its own, and the parked
+ * one is closed; an inter frame there has lost its references.
+ *
+ * A parked session is closed when a decode context takes another one, when
+ * its last picture's surface is destroyed, and at vaTerminate().
+ */
+
+static void context_teardown(struct v4l2r_context *ctx);
+
+static bool context_has_pictures(const struct v4l2r_context *ctx)
+{
+	for (unsigned int i = 0; i < ctx->nb_captures; i++)
+		if (ctx->captures[i].surface)
+			return true;
+
+	return false;
+}
+
+/* Whether the session goes on once its context is destroyed. */
+static bool context_can_park(const struct v4l2r_context *ctx)
+{
+	return ctx->codec && ctx->codec->session_outlives_context &&
+	       !ctx->vpp && ctx->video_fd >= 0 && ctx->streaming &&
+	       context_has_pictures(ctx);
+}
+
+static void context_close(struct v4l2r_context *ctx)
+{
+	v4l2r_trace("closing the parked %s session (%ux%u)\n",
+		    ctx->codec->name, ctx->picture_width, ctx->picture_height);
+
+	context_teardown(ctx);
+	free(ctx);
+}
+
+void v4l2r_context_close_parked(struct v4l2r_driver *drv)
+{
+	struct v4l2r_context *ctx;
+
+	pthread_mutex_lock(&drv->mutex);
+	ctx = drv->parked;
+	drv->parked = NULL;
+	pthread_mutex_unlock(&drv->mutex);
+
+	if (ctx)
+		context_close(ctx);
+}
+
+static void context_close_parked_if_unused(struct v4l2r_context *ctx)
+{
+	struct v4l2r_driver *drv = ctx->drv;
+	bool unused;
+
+	pthread_mutex_lock(&drv->mutex);
+	unused = drv->parked == ctx && !context_has_pictures(ctx);
+	if (unused)
+		drv->parked = NULL;
+	pthread_mutex_unlock(&drv->mutex);
+
+	if (unused)
+		context_close(ctx);
+}
+
+/*
+ * Park a destroyed context's session: its id goes, the object and its
+ * pictures' CAPTURE buffers stay. Surfaces given to it but never decoded into
+ * are let go, as at a destroy.
+ */
+static void context_park(struct v4l2r_context *ctx, VAContextID context_id)
+{
+	struct v4l2r_driver *drv = ctx->drv;
+	struct v4l2r_surface *surface;
+	unsigned int iter = 0;
+
+	v4l2r_context_close_parked(drv);
+
+	pthread_mutex_lock(&drv->mutex);
+	while ((surface = v4l2r_handles_next(&drv->surfaces, &iter, NULL))) {
+		if (surface->ctx == ctx && surface->capture_index < 0)
+			surface->ctx = NULL;
+	}
+	v4l2r_handles_take(&drv->contexts, context_id);
+	drv->parked = ctx;
+	pthread_mutex_unlock(&drv->mutex);
+
+	v4l2r_log("keeping the %ux%u %s session for the next context: its "
+		  "pictures may be references\n", ctx->picture_width,
+		  ctx->picture_height, ctx->codec->name);
+}
+
+/*
+ * The parked session, taken out of the parking, when a context of this
+ * config and size can go on in it; otherwise NULL, the parked session closed.
+ */
+static struct v4l2r_context *context_unpark(struct v4l2r_driver *drv,
+					    const struct v4l2r_config *config,
+					    int width, int height)
+{
+	struct v4l2r_context *ctx;
+
+	pthread_mutex_lock(&drv->mutex);
+	ctx = drv->parked;
+	drv->parked = NULL;
+	pthread_mutex_unlock(&drv->mutex);
+
+	if (!ctx)
+		return NULL;
+
+	if (ctx->profile != config->profile || ctx->codec != config->codec ||
+	    width <= 0 || height <= 0 ||
+	    (unsigned int)width > ctx->picture_width ||
+	    (unsigned int)height > ctx->picture_height) {
+		context_close(ctx);
+		return NULL;
+	}
+
+	return ctx;
+}
+
 void v4l2r_context_release_capture(struct v4l2r_context *ctx, int index)
 {
 	if (index < 0 || index >= (int)ctx->nb_captures)
@@ -513,6 +649,8 @@ void v4l2r_context_release_capture(struct v4l2r_context *ctx, int index)
 		  ctx->captures[index].surface->id, index);
 
 	capture_buffer_cleanup(&ctx->captures[index]);
+
+	context_close_parked_if_unused(ctx);
 }
 
 void v4l2r_flush_surface(struct v4l2r_surface *surface)
@@ -609,6 +747,28 @@ VAStatus v4l2r_CreateContext(VADriverContextP va_ctx, VAConfigID config_id,
 	config = V4L2R_CONFIG_GET(drv, config_id);
 	if (!config)
 		return VA_STATUS_ERROR_INVALID_CONFIG;
+
+	/* A decode context goes on in the parked session if it fits, and
+	 * closes it if not. */
+	ctx = config->codec ? context_unpark(drv, config, picture_width,
+					     picture_height) : NULL;
+	if (ctx) {
+		pthread_mutex_lock(&drv->mutex);
+		id = v4l2r_handles_insert(&drv->contexts, ctx);
+		pthread_mutex_unlock(&drv->mutex);
+		if (id == VA_INVALID_ID) {
+			context_close(ctx);
+			return VA_STATUS_ERROR_ALLOCATION_FAILED;
+		}
+
+		ctx->config_id = config_id;
+		ctx->ref_missing = false;
+		v4l2r_log("decoding %s at %dx%d in the %ux%u session of the "
+			  "context before\n", ctx->codec->name, picture_width,
+			  picture_height, ctx->picture_width,
+			  ctx->picture_height);
+		goto targets;
+	}
 
 	pthread_mutex_lock(&drv->mutex);
 	id = v4l2r_handles_alloc(&drv->contexts, sizeof(*ctx));
@@ -772,6 +932,7 @@ next:
 		}
 	}
 
+targets:
 	/* Bind the passed render targets up front when given; any other
 	 * surface gets bound on first use. */
 	for (int i = 0; i < num_render_targets; i++) {
@@ -782,6 +943,9 @@ next:
 			status = VA_STATUS_ERROR_INVALID_SURFACE;
 			goto fail;
 		}
+		/* A picture of the session taken over stays its own. */
+		if (surface->ctx == ctx && surface->capture_index >= 0)
+			continue;
 		if (surface->ctx || surface->capture_index != -1)
 			v4l2r_log("overwriting surface 0x%x, has_ctx %s index %d\n",
 				  surface->id, surface->ctx ? "Y" : "N",
@@ -798,29 +962,13 @@ fail:
 	return status;
 }
 
-VAStatus v4l2r_DestroyContext(VADriverContextP va_ctx, VAContextID context_id)
+/* Stop and free a context's session, all but the object itself. */
+static void context_teardown(struct v4l2r_context *ctx)
 {
-	struct v4l2r_driver *drv = v4l2r_driver(va_ctx);
-	struct v4l2r_context *ctx;
+	struct v4l2r_driver *drv = ctx->drv;
 	enum v4l2_buf_type type;
 	unsigned int iter = 0;
 	struct v4l2r_surface *surface;
-
-	ctx = V4L2R_CONTEXT_GET(drv, context_id);
-	if (!ctx)
-		return VA_STATUS_ERROR_INVALID_CONTEXT;
-
-	/*
-	 * A frame the codec still holds back was rendered all the same, and
-	 * its surface outlives the context: a client may read it after this.
-	 * Submit it, so that the wait below decodes it.
-	 */
-	if (ctx->video_fd >= 0 && ctx->codec && ctx->codec->flush &&
-	    ctx->codec_priv) {
-		pthread_mutex_lock(&ctx->picture_mutex);
-		ctx->codec->flush(ctx, NULL);
-		pthread_mutex_unlock(&ctx->picture_mutex);
-	}
 
 	if (ctx->video_fd >= 0 && ctx->streaming) {
 		v4l2r_wait_completed(ctx, ctx->submitted);
@@ -859,6 +1007,35 @@ VAStatus v4l2r_DestroyContext(VADriverContextP va_ctx, VAContextID context_id)
 	free(ctx->codec_priv);
 	pthread_mutex_destroy(&ctx->mutex);
 	pthread_mutex_destroy(&ctx->picture_mutex);
+}
+
+VAStatus v4l2r_DestroyContext(VADriverContextP va_ctx, VAContextID context_id)
+{
+	struct v4l2r_driver *drv = v4l2r_driver(va_ctx);
+	struct v4l2r_context *ctx;
+
+	ctx = V4L2R_CONTEXT_GET(drv, context_id);
+	if (!ctx)
+		return VA_STATUS_ERROR_INVALID_CONTEXT;
+
+	/*
+	 * A frame the codec still holds back was rendered all the same, and
+	 * its surface outlives the context: a client may read it after this.
+	 * Submit it, so that the wait in the teardown decodes it.
+	 */
+	if (ctx->video_fd >= 0 && ctx->codec && ctx->codec->flush &&
+	    ctx->codec_priv) {
+		pthread_mutex_lock(&ctx->picture_mutex);
+		ctx->codec->flush(ctx, NULL);
+		pthread_mutex_unlock(&ctx->picture_mutex);
+	}
+
+	if (context_can_park(ctx)) {
+		context_park(ctx, context_id);
+		return VA_STATUS_SUCCESS;
+	}
+
+	context_teardown(ctx);
 
 	pthread_mutex_lock(&drv->mutex);
 	v4l2r_handles_free(&drv->contexts, context_id);

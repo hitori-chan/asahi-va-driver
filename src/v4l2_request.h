@@ -123,7 +123,11 @@ int v4l2r_handles_init(struct v4l2r_handles *h, uint32_t id_offset);
 void v4l2r_handles_destroy(struct v4l2r_handles *h);
 /* Allocates a zeroed object of object_size, returns its id or VA_INVALID_ID. */
 uint32_t v4l2r_handles_alloc(struct v4l2r_handles *h, size_t object_size);
+/* Gives an object made elsewhere (malloc()ed) an id, or VA_INVALID_ID. */
+uint32_t v4l2r_handles_insert(struct v4l2r_handles *h, void *object);
 void *v4l2r_handles_lookup(struct v4l2r_handles *h, uint32_t id);
+/* Frees the id and hands its object back, still allocated. */
+void *v4l2r_handles_take(struct v4l2r_handles *h, uint32_t id);
 void v4l2r_handles_free(struct v4l2r_handles *h, uint32_t id);
 /* Iterate live objects; *iter starts at 0. Returns NULL at the end. */
 void *v4l2r_handles_next(struct v4l2r_handles *h, unsigned int *iter,
@@ -326,6 +330,9 @@ struct v4l2r_context {
 	/* Video processing state for VAEntrypointVideoProc contexts; such
 	 * contexts have no codec, decoder device or queues. See convert.c. */
 	struct vpp_ctx *vpp;
+
+	/* A frame's reference was no picture of this session (logged once). */
+	bool ref_missing;
 };
 
 /* Submit any decode a codec is holding back for this surface (no-op unless
@@ -339,6 +346,10 @@ struct v4l2r_driver {
 	struct v4l2r_handles buffers;
 	struct v4l2r_handles images;
 	pthread_mutex_t mutex;
+
+	/* A destroyed context's decode session, kept for the next context
+	 * (context.c, "A session kept across contexts"); driver mutex. */
+	struct v4l2r_context *parked;
 
 	struct v4l2r_decoder decoders[V4L2R_MAX_DECODERS];
 	unsigned int nb_decoders;
@@ -417,8 +428,9 @@ static inline uint64_t v4l2r_capture_index_timestamp(int index)
 }
 
 /* Timestamp of the CAPTURE buffer a reference surface was decoded into.
- * Returns 0 when the surface is invalid or was never decoded. */
-uint64_t v4l2r_surface_timestamp(struct v4l2r_driver *drv, VASurfaceID id);
+ * Returns 0 when the surface is invalid, was never decoded, or was decoded
+ * in another session (whose buffers the decoder cannot reach). */
+uint64_t v4l2r_surface_timestamp(struct v4l2r_context *ctx, VASurfaceID id);
 
 int v4l2r_set_controls(struct v4l2r_context *ctx, int request_fd,
 		       struct v4l2_ext_control *controls, unsigned int count);
@@ -474,6 +486,8 @@ VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
 
 /* Return a destroyed surface's CAPTURE buffer to the orphan free list. */
 void v4l2r_context_release_capture(struct v4l2r_context *ctx, int index);
+/* Close the parked decode session, if any (driver mutex not held). */
+void v4l2r_context_close_parked(struct v4l2r_driver *drv);
 
 /* --- surface helpers (surface.c) --- */
 

@@ -35,6 +35,14 @@ struct v4l2r_codec {
 	 * frame, flushing it unconditionally. */
 	VAStatus (*flush)(struct v4l2r_context *ctx,
 			  struct v4l2r_surface *target);
+
+	/*
+	 * A stream may change its size at an inter frame, which predicts from
+	 * references of the old size (VP9). A client makes a new context for
+	 * the new size, so a destroyed context's session is kept for the next
+	 * one (context.c, "A session kept across contexts").
+	 */
+	bool session_outlives_context;
 };
 
 extern const struct v4l2r_codec v4l2r_codec_mpeg2;

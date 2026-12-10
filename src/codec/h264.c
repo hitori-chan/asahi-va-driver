@@ -371,7 +371,7 @@ static void h264_fill_dpb(struct v4l2r_context *ctx,
 			continue;
 
 		entry = &decode->dpb[entries++];
-		entry->reference_ts = v4l2r_surface_timestamp(ctx->drv,
+		entry->reference_ts = v4l2r_surface_timestamp(ctx,
 							      ref->picture_id);
 		entry->pic_num = ref->frame_idx;
 		entry->frame_num = ref->frame_idx;
@@ -416,7 +416,7 @@ static void h264_fill_ref_list(struct v4l2r_context *ctx,
 		if (ref->picture_id == VA_INVALID_SURFACE)
 			continue;
 
-		timestamp = v4l2r_surface_timestamp(ctx->drv, ref->picture_id);
+		timestamp = v4l2r_surface_timestamp(ctx, ref->picture_id);
 
 		for (unsigned int j = 0; j < 16; j++) {
 			const struct v4l2_h264_dpb_entry *entry = &decode->dpb[j];

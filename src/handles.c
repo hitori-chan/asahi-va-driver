@@ -33,10 +33,9 @@ void v4l2r_handles_destroy(struct v4l2r_handles *h)
 	h->size = 0;
 }
 
-uint32_t v4l2r_handles_alloc(struct v4l2r_handles *h, size_t object_size)
+uint32_t v4l2r_handles_insert(struct v4l2r_handles *h, void *object)
 {
 	unsigned int i;
-	void *object;
 
 	for (i = 0; i < h->size; i++) {
 		if (!h->slots[i])
@@ -53,12 +52,23 @@ uint32_t v4l2r_handles_alloc(struct v4l2r_handles *h, size_t object_size)
 		h->size = size;
 	}
 
-	object = calloc(1, object_size);
+	h->slots[i] = object;
+	return h->id_offset + i;
+}
+
+uint32_t v4l2r_handles_alloc(struct v4l2r_handles *h, size_t object_size)
+{
+	void *object = calloc(1, object_size);
+	uint32_t id;
+
 	if (!object)
 		return VA_INVALID_ID;
 
-	h->slots[i] = object;
-	return h->id_offset + i;
+	id = v4l2r_handles_insert(h, object);
+	if (id == VA_INVALID_ID)
+		free(object);
+
+	return id;
 }
 
 void *v4l2r_handles_lookup(struct v4l2r_handles *h, uint32_t id)
@@ -71,15 +81,22 @@ void *v4l2r_handles_lookup(struct v4l2r_handles *h, uint32_t id)
 	return h->slots[index];
 }
 
-void v4l2r_handles_free(struct v4l2r_handles *h, uint32_t id)
+void *v4l2r_handles_take(struct v4l2r_handles *h, uint32_t id)
 {
 	uint32_t index = id - h->id_offset;
+	void *object;
 
 	if (id < h->id_offset || index >= h->size)
-		return;
+		return NULL;
 
-	free(h->slots[index]);
+	object = h->slots[index];
 	h->slots[index] = NULL;
+	return object;
+}
+
+void v4l2r_handles_free(struct v4l2r_handles *h, uint32_t id)
+{
+	free(v4l2r_handles_take(h, id));
 }
 
 int v4l2r_array_reserve(void **array, unsigned int *alloc_elements,

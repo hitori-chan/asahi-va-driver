@@ -688,12 +688,27 @@ static void vp9_fill_frame(struct v4l2r_context *ctx)
 	if (hdr->color_range_full)
 		frame->flags |= V4L2_VP9_FRAME_FLAG_COLOR_RANGE_FULL_SWING;
 
-	frame->last_frame_ts = v4l2r_surface_timestamp(ctx->drv,
+	frame->last_frame_ts = v4l2r_surface_timestamp(ctx,
 			pic->reference_frames[pic->pic_fields.bits.last_ref_frame]);
-	frame->golden_frame_ts = v4l2r_surface_timestamp(ctx->drv,
+	frame->golden_frame_ts = v4l2r_surface_timestamp(ctx,
 			pic->reference_frames[pic->pic_fields.bits.golden_ref_frame]);
-	frame->alt_frame_ts = v4l2r_surface_timestamp(ctx->drv,
+	frame->alt_frame_ts = v4l2r_surface_timestamp(ctx,
 			pic->reference_frames[pic->pic_fields.bits.alt_ref_frame]);
+
+	/*
+	 * An inter frame predicts from all three. One the decoder cannot find
+	 * (a picture of a session gone: a frame larger than the session's
+	 * formats starts a new one) leaves the picture wrong.
+	 */
+	if (!(frame->flags & (V4L2_VP9_FRAME_FLAG_KEY_FRAME |
+			      V4L2_VP9_FRAME_FLAG_INTRA_ONLY)) &&
+	    (!frame->last_frame_ts || !frame->golden_frame_ts ||
+	     !frame->alt_frame_ts) && !ctx->ref_missing) {
+		ctx->ref_missing = true;
+		v4l2r_log("vp9: a %ux%u inter frame's reference is no picture of "
+			  "this session: the picture will be wrong\n",
+			  pic->frame_width, pic->frame_height);
+	}
 
 	if (pic->pic_fields.bits.last_ref_frame_sign_bias)
 		frame->ref_frame_sign_bias |= V4L2_VP9_SIGN_BIAS_LAST;
@@ -819,6 +834,7 @@ const struct v4l2r_codec v4l2r_codec_vp9 = {
 	.begin_picture = vp9_begin_picture,
 	.render_buffer = vp9_render_buffer,
 	.end_picture = vp9_end_picture,
+	.session_outlives_context = true,
 };
 
 #endif /* HAVE_V4L2_CTRL_VP9 */
