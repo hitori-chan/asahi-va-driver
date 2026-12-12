@@ -93,6 +93,19 @@ enum v4l2r_cache_mode v4l2r_cache_mode(void)
 	return mode;
 }
 
+bool v4l2r_interchange_forced(void)
+{
+	static int forced = -1;
+
+	if (forced < 0) {
+		const char *env = getenv("ASAHI_VA_INTERCHANGE");
+
+		forced = env && !strcmp(env, "1");
+	}
+
+	return forced;
+}
+
 /* --- codec and format tables --- */
 
 static const struct v4l2r_codec *const codecs[] = {
@@ -161,6 +174,9 @@ unsigned int v4l2r_profile_rt_format(VAProfile profile)
 static const struct v4l2r_format_info format_infos[] = {
 	{ V4L2_PIX_FMT_NV12, DRM_FORMAT_NV12, DRM_FORMAT_MOD_LINEAR,
 	  VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, 8, true },
+	/* The AVD's reference image, for the display controller alone. */
+	{ V4L2_PIX_FMT_APPLE_AX12, DRM_FORMAT_NV12,
+	  DRM_FORMAT_MOD_APPLE_INTERCHANGE, 0, VA_RT_FORMAT_YUV420, 8, false },
 #if defined(V4L2_PIX_FMT_NV12_32L32)
 	{ V4L2_PIX_FMT_NV12_32L32, DRM_FORMAT_NV12, DRM_FORMAT_MOD_ALLWINNER_TILED,
 	  0, VA_RT_FORMAT_YUV420, 8, false },
