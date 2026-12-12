@@ -609,10 +609,6 @@ static void context_park(struct v4l2r_context *ctx, VAContextID context_id)
 }
 
 /*
- * The parked session, taken out of the parking, when a context of this
- * config and size can go on in it; otherwise NULL, the parked session closed.
- */
-/*
  * An Interchange session's buffers are laid out on their 32-pixel tile grid,
  * and the AVD writes a picture on its own: one on another grid is refused
  * (the kernel's avd_ix_picture_fits()).
@@ -629,6 +625,10 @@ static bool ix_grid_fits(const struct v4l2r_context *ctx, int width,
 	       (height + 31) / 32 == (int)(pix->height + 31) / 32;
 }
 
+/*
+ * The parked session, taken out of the parking, when a context of this
+ * config and size can go on in it; otherwise NULL, the parked session closed.
+ */
 static struct v4l2r_context *context_unpark(struct v4l2r_driver *drv,
 					    const struct v4l2r_config *config,
 					    int width, int height)
@@ -698,6 +698,10 @@ VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
 		return VA_STATUS_ERROR_SURFACE_BUSY;
 
 	if (starting) {
+		/* A dynamic pool's surfaces come to a context at their first
+		 * decode, not as its render targets. */
+		if (surface->va.interchange)
+			ctx->interchange = true;
 		ret = select_capture_format(ctx);
 		if (ret < 0) {
 			v4l2r_log("failed to select a CAPTURE format: %s\n",

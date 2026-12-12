@@ -53,25 +53,23 @@ static void surface_unmap(struct v4l2r_surface *surface)
 }
 
 /*
- * The modifiers a client's surfaces may have (VASurfaceAttribDRMFormatModifiers):
- * linear is what decodes give, Interchange what the AVD's display picture is
- * (8-bit 4:2:0, the display controller alone reads it). Interchange only when
- * the client takes nothing else.
+ * Whether a client's surfaces take Interchange alone, by their modifiers
+ * (VASurfaceAttribDRMFormatModifiers): a decode gives linear pictures, or the
+ * AVD's Interchange image (8-bit 4:2:0), which the display controller alone
+ * reads. A list with neither gets linear pictures, as before the list was read.
  */
-static bool modifiers_take(const VADRMFormatModifierList *list,
-			   bool *interchange)
+static bool modifiers_interchange(const VADRMFormatModifierList *list)
 {
 	bool linear = false, ix = false;
 
-	for (uint32_t i = 0; i < list->num_modifiers; i++) {
+	for (uint32_t i = 0; list && list->modifiers && i < list->num_modifiers; i++) {
 		if (list->modifiers[i] == DRM_FORMAT_MOD_LINEAR)
 			linear = true;
 		else if (list->modifiers[i] == DRM_FORMAT_MOD_APPLE_INTERCHANGE)
 			ix = true;
 	}
 
-	*interchange = ix && !linear;
-	return linear || ix;
+	return ix && !linear;
 }
 
 VAStatus v4l2r_CreateSurfaces2(VADriverContextP va_ctx, unsigned int format,
@@ -93,15 +91,8 @@ VAStatus v4l2r_CreateSurfaces2(VADriverContextP va_ctx, unsigned int format,
 				return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
 		}
 		if (attrib_list[i].type == VASurfaceAttribDRMFormatModifiers &&
-		    (attrib_list[i].flags & VA_SURFACE_ATTRIB_SETTABLE)) {
-			const VADRMFormatModifierList *list =
-				attrib_list[i].value.value.p;
-
-			if (!list || !list->num_modifiers || !list->modifiers)
-				return VA_STATUS_ERROR_INVALID_PARAMETER;
-			if (!modifiers_take(list, &interchange))
-				return VA_STATUS_ERROR_ATTR_NOT_SUPPORTED;
-		}
+		    (attrib_list[i].flags & VA_SURFACE_ATTRIB_SETTABLE))
+			interchange = modifiers_interchange(attrib_list[i].value.value.p);
 	}
 
 	for (i = 0; i < num_surfaces; i++) {
@@ -741,10 +732,6 @@ int v4l2r_surface_fit(struct v4l2r_driver *drv, struct v4l2r_surface *surface,
 	return 0;
 }
 
-/*
- * Describe the surface memory layout for DRM consumers, following the
- * layout rules of the FFmpeg v4l2-request hwcontext.
- */
 static uint32_t pow2_ceil(uint32_t v)
 {
 	return v <= 1 ? 1 : 1u << (32 - __builtin_clz(v - 1));
@@ -772,6 +759,10 @@ static void ix_layout(uint32_t width, uint32_t height, uint32_t *pitch,
 	*offset1 = ((data + 15) & ~15u) + ((meta + 15) & ~15u);
 }
 
+/*
+ * Describe the surface memory layout for DRM consumers, following the
+ * layout rules of the FFmpeg v4l2-request hwcontext.
+ */
 static VAStatus fill_prime_descriptor(const struct v4l2r_surface *view,
 				      uint32_t flags,
 				      VADRMPRIMESurfaceDescriptor *desc)
