@@ -697,7 +697,12 @@ VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
 	if (surface->ctx && surface->ctx != ctx)
 		return VA_STATUS_ERROR_SURFACE_BUSY;
 
-	if (starting) {
+	/*
+	 * The CAPTURE format is chosen once, before the queue has a buffer: a
+	 * first decode whose buffer then failed (a backing not made) leaves
+	 * one there, and S_FMT on it is EBUSY at every later frame.
+	 */
+	if (starting && !ctx->capture_chosen) {
 		/* A dynamic pool's surfaces come to a context at their first
 		 * decode, not as its render targets. */
 		if (surface->va.interchange)
@@ -723,6 +728,7 @@ VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
 				  strerror(errno));
 			return VA_STATUS_ERROR_OPERATION_FAILED;
 		}
+		ctx->capture_chosen = true;
 	}
 
 	/* Bind (and, if reused, drain the references of) the surface's CAPTURE

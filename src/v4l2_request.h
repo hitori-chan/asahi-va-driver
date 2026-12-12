@@ -328,6 +328,9 @@ struct v4l2r_context {
 	uint32_t output_capabilities;
 	uint32_t capture_capabilities;
 	bool streaming;			/* CAPTURE side fully configured */
+	/* Its format set and OUTPUT streaming: not set again (a first
+	 * decode's buffer may be on the CAPTURE queue before streaming). */
+	bool capture_chosen;
 
 	struct v4l2r_output_buffer output[V4L2R_OUTPUT_BUFFERS];
 	uint8_t next_output;

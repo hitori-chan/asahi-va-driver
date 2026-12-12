@@ -405,10 +405,16 @@ static int surface_alloc(struct v4l2r_decoder *dec,
 		 * EINVAL and no backing. Give the instance the context's coded
 		 * format first: its own CAPTURE format is then the context's
 		 * picture at the 8-bit default, never larger than the context's.
+		 * Then the context's CAPTURE format itself: an Interchange one
+		 * (AX12, no linear picture) is smaller than that default, and
+		 * its buffer got EINVAL the same way. A decoder that takes
+		 * another format without the stream's controls keeps its own.
 		 */
 		out = *ctx_out;
 		if (ioctl(fd, VIDIOC_S_FMT, &out) < 0)
 			goto done;
+		cap = *ctx_cap;
+		(void)ioctl(fd, VIDIOC_S_FMT, &cap);
 		cap = *ctx_cap;
 	}
 
