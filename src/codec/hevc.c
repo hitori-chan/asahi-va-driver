@@ -425,6 +425,11 @@ static void hevc_fill_sps_pps(struct v4l2r_context *ctx,
 	struct v4l2_ctrl_hevc_sps *sps = &codec->sps;
 	struct v4l2_ctrl_hevc_pps *pps = &codec->pps;
 
+	/* The kernel takes a monochrome picture into a linear buffer only,
+	 * its chroma filled by the CPU: no Interchange. */
+	if (!pic->pic_fields.bits.chroma_format_idc)
+		ctx->linear_only = true;
+
 	*sps = (struct v4l2_ctrl_hevc_sps) {
 		.pic_width_in_luma_samples = pic->pic_width_in_luma_samples,
 		.pic_height_in_luma_samples = pic->pic_height_in_luma_samples,
