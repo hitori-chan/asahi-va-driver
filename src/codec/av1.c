@@ -624,6 +624,10 @@ static void av1_grain_prepare(struct v4l2r_context *ctx)
 
 	codec->cur_grain = false;
 
+	/* The CPU writes the grain into a linear picture: no Interchange. */
+	if (pic->seq_info_fields.fields.film_grain_params_present)
+		ctx->linear_only = true;
+
 	if (!pic->seq_info_fields.fields.film_grain_params_present ||
 	    !fg->film_grain_info_fields.bits.apply_grain)
 		return;

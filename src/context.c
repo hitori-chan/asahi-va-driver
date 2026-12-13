@@ -143,6 +143,10 @@ static int select_capture_format(struct v4l2r_context *ctx)
 			score += 2;
 		if (info->linear && info->va_fourcc && depth_ok)
 			score += 4;
+		/* what the client takes, over a linear picture */
+		if (info->pixelformat == V4L2_PIX_FMT_APPLE_AX12 && depth_ok &&
+		    ctx->interchange && !ctx->linear_only)
+			score += 8;
 
 		if (score > best_score) {
 			best_score = score;
@@ -605,6 +609,23 @@ static void context_park(struct v4l2r_context *ctx, VAContextID context_id)
 }
 
 /*
+ * An Interchange session's buffers are laid out on their 32-pixel tile grid,
+ * and the AVD writes a picture on its own: one on another grid is refused
+ * (the kernel's avd_ix_picture_fits()).
+ */
+static bool ix_grid_fits(const struct v4l2r_context *ctx, int width,
+			 int height)
+{
+	const struct v4l2_pix_format_mplane *pix = &ctx->capture_format.fmt.pix_mp;
+
+	if (!ctx->streaming || pix->pixelformat != V4L2_PIX_FMT_APPLE_AX12)
+		return true;
+
+	return (width + 31) / 32 == (int)(pix->width + 31) / 32 &&
+	       (height + 31) / 32 == (int)(pix->height + 31) / 32;
+}
+
+/*
  * The parked session, taken out of the parking, when a context of this
  * config and size can go on in it; otherwise NULL, the parked session closed.
  */
@@ -625,7 +646,8 @@ static struct v4l2r_context *context_unpark(struct v4l2r_driver *drv,
 	if (ctx->profile != config->profile || ctx->codec != config->codec ||
 	    width <= 0 || height <= 0 ||
 	    (unsigned int)width > ctx->picture_width ||
-	    (unsigned int)height > ctx->picture_height) {
+	    (unsigned int)height > ctx->picture_height ||
+	    !ix_grid_fits(ctx, width, height)) {
 		context_close(ctx);
 		return NULL;
 	}
@@ -675,7 +697,16 @@ VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
 	if (surface->ctx && surface->ctx != ctx)
 		return VA_STATUS_ERROR_SURFACE_BUSY;
 
-	if (starting) {
+	/*
+	 * The CAPTURE format is chosen once, before the queue has a buffer: a
+	 * first decode whose buffer then failed (a backing not made) leaves
+	 * one there, and S_FMT on it is EBUSY at every later frame.
+	 */
+	if (starting && !ctx->capture_chosen) {
+		/* A dynamic pool's surfaces come to a context at their first
+		 * decode, not as its render targets. */
+		if (surface->va.interchange)
+			ctx->interchange = true;
 		ret = select_capture_format(ctx);
 		if (ret < 0) {
 			v4l2r_log("failed to select a CAPTURE format: %s\n",
@@ -697,6 +728,7 @@ VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
 				  strerror(errno));
 			return VA_STATUS_ERROR_OPERATION_FAILED;
 		}
+		ctx->capture_chosen = true;
 	}
 
 	/* Bind (and, if reused, drain the references of) the surface's CAPTURE
@@ -933,6 +965,10 @@ next:
 	}
 
 targets:
+	/* An Interchange picture for a client that takes nothing else. */
+	if (v4l2r_interchange_forced())
+		ctx->interchange = true;
+
 	/* Bind the passed render targets up front when given; any other
 	 * surface gets bound on first use. */
 	for (int i = 0; i < num_render_targets; i++) {
@@ -943,6 +979,8 @@ targets:
 			status = VA_STATUS_ERROR_INVALID_SURFACE;
 			goto fail;
 		}
+		if (surface->va.interchange)
+			ctx->interchange = true;
 		/* A picture of the session taken over stays its own. */
 		if (surface->ctx == ctx && surface->capture_index >= 0)
 			continue;

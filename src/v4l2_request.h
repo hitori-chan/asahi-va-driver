@@ -46,6 +46,18 @@ static inline uint64_t v4l2r_now_ns(void)
 	return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
 }
 
+/*
+ * Apple Interchange: the compressed layout the AVD keeps its references in
+ * and the display controller scans out (kernel uapi; newer than some
+ * distributions' headers).
+ */
+#ifndef DRM_FORMAT_MOD_APPLE_INTERCHANGE
+#define DRM_FORMAT_MOD_APPLE_INTERCHANGE fourcc_mod_code(APPLE, 3)
+#endif
+#ifndef V4L2_PIX_FMT_APPLE_AX12
+#define V4L2_PIX_FMT_APPLE_AX12	v4l2_fourcc('A', 'X', '1', '2')
+#endif
+
 #define V4L2R_MAX_PROFILES		32
 #define V4L2R_MAX_ENTRYPOINTS		4
 #define V4L2R_MAX_CONFIG_ATTRIBUTES	16
@@ -157,6 +169,8 @@ struct v4l2r_surface {
 		unsigned int height;
 		unsigned int rt_format;
 		uint32_t fourcc;		/* requested pixel format, 0 = default */
+		/* The client takes Interchange only (its DRM format modifiers). */
+		bool interchange;
 	} va;
 	int capture_index;		/* CAPTURE buffer index, -1 if unbound */
 	VASurfaceStatus status;
@@ -220,6 +234,15 @@ enum v4l2r_cache_mode {
 	V4L2R_CACHE_NOSETTLE,	/* "nosettle": cached, v4l2r_surface_settle() off */
 };
 enum v4l2r_cache_mode v4l2r_cache_mode(void);
+
+/*
+ * ASAHI_VA_INTERCHANGE=1 (driver.c): decode 8-bit 4:2:0 into Apple
+ * Interchange for every client, as for one whose surfaces take that modifier
+ * only. The display controller scans it out; the GPU and the CPU cannot read
+ * it, so only for a client that hands its pictures to the display alone
+ * (mpv's dmabuf-wayland on a compositor that puts them on a plane).
+ */
+bool v4l2r_interchange_forced(void);
 
 /* Per CAPTURE buffer state, lives in the context that allocated it. The
  * buffer holds the current decoded content of ->surface, or is free when
@@ -294,12 +317,20 @@ struct v4l2r_context {
 	unsigned int picture_width;
 	unsigned int picture_height;
 	unsigned int bit_depth;		/* hint from the VA profile */
+	/* The client's surfaces take Interchange (v4l2r_interchange_forced(),
+	 * the surfaces' modifiers), unless a codec needs a linear picture
+	 * (AV1's film grain, written by the CPU). */
+	bool interchange;
+	bool linear_only;
 
 	struct v4l2_format output_format;
 	struct v4l2_format capture_format;
 	uint32_t output_capabilities;
 	uint32_t capture_capabilities;
 	bool streaming;			/* CAPTURE side fully configured */
+	/* Its format set and OUTPUT streaming: not set again (a first
+	 * decode's buffer may be on the CAPTURE queue before streaming). */
+	bool capture_chosen;
 
 	struct v4l2r_output_buffer output[V4L2R_OUTPUT_BUFFERS];
 	uint8_t next_output;

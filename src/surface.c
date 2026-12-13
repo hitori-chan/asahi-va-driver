@@ -52,6 +52,26 @@ static void surface_unmap(struct v4l2r_surface *surface)
 	       VIDEO_MAX_PLANES * sizeof(*surface->plane_size));
 }
 
+/*
+ * Whether a client's surfaces take Interchange alone, by their modifiers
+ * (VASurfaceAttribDRMFormatModifiers): a decode gives linear pictures, or the
+ * AVD's Interchange image (8-bit 4:2:0), which the display controller alone
+ * reads. A list with neither gets linear pictures, as before the list was read.
+ */
+static bool modifiers_interchange(const VADRMFormatModifierList *list)
+{
+	bool linear = false, ix = false;
+
+	for (uint32_t i = 0; list && list->modifiers && i < list->num_modifiers; i++) {
+		if (list->modifiers[i] == DRM_FORMAT_MOD_LINEAR)
+			linear = true;
+		else if (list->modifiers[i] == DRM_FORMAT_MOD_APPLE_INTERCHANGE)
+			ix = true;
+	}
+
+	return ix && !linear;
+}
+
 VAStatus v4l2r_CreateSurfaces2(VADriverContextP va_ctx, unsigned int format,
 			       unsigned int width, unsigned int height,
 			       VASurfaceID *surfaces, unsigned int num_surfaces,
@@ -59,6 +79,7 @@ VAStatus v4l2r_CreateSurfaces2(VADriverContextP va_ctx, unsigned int format,
 			       unsigned int num_attribs)
 {
 	struct v4l2r_driver *drv = v4l2r_driver(va_ctx);
+	bool interchange = false;
 	uint32_t fourcc = 0;
 	unsigned int i;
 
@@ -69,6 +90,9 @@ VAStatus v4l2r_CreateSurfaces2(VADriverContextP va_ctx, unsigned int format,
 			if (fourcc != VA_FOURCC_NV12 && fourcc != VA_FOURCC_P010)
 				return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
 		}
+		if (attrib_list[i].type == VASurfaceAttribDRMFormatModifiers &&
+		    (attrib_list[i].flags & VA_SURFACE_ATTRIB_SETTABLE))
+			interchange = modifiers_interchange(attrib_list[i].value.value.p);
 	}
 
 	for (i = 0; i < num_surfaces; i++) {
@@ -88,6 +112,7 @@ VAStatus v4l2r_CreateSurfaces2(VADriverContextP va_ctx, unsigned int format,
 		surface->va.height = height;
 		surface->va.rt_format = format;
 		surface->va.fourcc = fourcc;
+		surface->va.interchange = interchange;
 		surface->capture_index = -1;
 		surface->status = VASurfaceReady;
 
@@ -380,10 +405,16 @@ static int surface_alloc(struct v4l2r_decoder *dec,
 		 * EINVAL and no backing. Give the instance the context's coded
 		 * format first: its own CAPTURE format is then the context's
 		 * picture at the 8-bit default, never larger than the context's.
+		 * Then the context's CAPTURE format itself: an Interchange one
+		 * (AX12, no linear picture) is smaller than that default, and
+		 * its buffer got EINVAL the same way. A decoder that takes
+		 * another format without the stream's controls keeps its own.
 		 */
 		out = *ctx_out;
 		if (ioctl(fd, VIDIOC_S_FMT, &out) < 0)
 			goto done;
+		cap = *ctx_cap;
+		(void)ioctl(fd, VIDIOC_S_FMT, &cap);
 		cap = *ctx_cap;
 	}
 
@@ -707,6 +738,33 @@ int v4l2r_surface_fit(struct v4l2r_driver *drv, struct v4l2r_surface *surface,
 	return 0;
 }
 
+static uint32_t pow2_ceil(uint32_t v)
+{
+	return v <= 1 ? 1 : 1u << (32 - __builtin_clz(v - 1));
+}
+
+/*
+ * An AX12 picture, the AVD's reference image (the kernel's fill_comp() for
+ * 8-bit 4:2:0): luma in 32x32 tiles of 1 KiB, then their metadata (32 bytes a
+ * tile, on a power-of-two grid), then chroma in 16x16 tiles of 512 bytes and
+ * theirs (8 bytes), each 16-byte aligned. The display driver derives the same
+ * from the framebuffer's size (drm/apple apple_get_ix_layout()), the metadata
+ * right after each plane's data, so the second plane's offset is all it
+ * takes. The pitches are the rows the tiles span, which the importer only
+ * checks against the buffer's size.
+ */
+static void ix_layout(uint32_t width, uint32_t height, uint32_t *pitch,
+		      uint32_t *offset1, uint32_t *pitch1)
+{
+	uint32_t tiles_w = (width + 31) / 32, tiles_h = (height + 31) / 32;
+	uint32_t data = tiles_w * tiles_h * 1024;
+	uint32_t meta = pow2_ceil(tiles_w) * pow2_ceil(tiles_h) * 32;
+
+	*pitch = tiles_w * 32;
+	*pitch1 = tiles_w * 32;
+	*offset1 = ((data + 15) & ~15u) + ((meta + 15) & ~15u);
+}
+
 /*
  * Describe the surface memory layout for DRM consumers, following the
  * layout rules of the FFmpeg v4l2-request hwcontext.
@@ -750,6 +808,9 @@ static VAStatus fill_prime_descriptor(const struct v4l2r_surface *view,
 
 	offset1 = pitch * height;
 	pitch1 = pitch;
+
+	if (pixelformat == V4L2_PIX_FMT_APPLE_AX12)
+		ix_layout(width, height, &pitch, &offset1, &pitch1);
 
 #if defined(V4L2_PIX_FMT_NV12MT_COL128) && defined(V4L2_PIX_FMT_NV12MT_10_COL128)
 	if (pixelformat == V4L2_PIX_FMT_NV12MT_COL128 ||
