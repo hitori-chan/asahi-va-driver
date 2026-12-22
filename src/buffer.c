@@ -105,7 +105,7 @@ static VAStatus buffer_map(struct v4l2r_driver *drv, VABufferID buf_id,
 
 	pthread_mutex_lock(&drv->mutex);
 	buffer = V4L2R_BUFFER(drv, buf_id);
-	if (!buffer) {
+	if (!buffer || !buffer->data) {
 		pthread_mutex_unlock(&drv->mutex);
 		return VA_STATUS_ERROR_INVALID_BUFFER;
 	}

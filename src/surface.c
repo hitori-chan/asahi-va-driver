@@ -171,11 +171,14 @@ VAStatus v4l2r_DestroySurfaces(VADriverContextP va_ctx, VASurfaceID *surface_lis
 			struct v4l2r_buffer *buffer;
 			unsigned int iter = 0;
 
-			/* An image outliving its surface no longer counts. */
+			/* An image outliving its surface no longer counts,
+			 * and has no pixels: its data was the mapping. */
 			while ((buffer = v4l2r_handles_next(&drv->buffers,
 							   &iter, NULL)))
-				if (buffer->surface == surface)
+				if (buffer->surface == surface) {
 					buffer->surface = NULL;
+					buffer->data = NULL;
+				}
 		}
 		v4l2r_handles_free(&drv->surfaces, surface_list[i]);
 		pthread_mutex_unlock(&drv->mutex);

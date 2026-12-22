@@ -322,7 +322,7 @@ VAStatus v4l2r_GetImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 
 	buffer = V4L2R_BUFFER_GET(drv, image->buf);
-	if (!buffer)
+	if (!buffer || !buffer->data)
 		return VA_STATUS_ERROR_INVALID_BUFFER;
 
 	src_luma = surface->map[0];
@@ -419,7 +419,7 @@ VAStatus v4l2r_PutImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 
 	buffer = V4L2R_BUFFER_GET(drv, image->buf);
-	if (!buffer)
+	if (!buffer || !buffer->data)
 		return VA_STATUS_ERROR_INVALID_BUFFER;
 
 	dst_luma = surface->map[0];
