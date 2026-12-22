@@ -128,8 +128,7 @@ VAStatus v4l2r_CreateSurfaces2(VADriverContextP va_ctx, unsigned int format,
 fail:
 	pthread_mutex_lock(&drv->mutex);
 	while (i--) {
-		struct v4l2r_surface *surface =
-			V4L2R_SURFACE_GET(drv, surfaces[i]);
+		struct v4l2r_surface *surface = V4L2R_SURFACE(drv, surfaces[i]);
 
 		if (surface)
 			pthread_mutex_destroy(&surface->mutex);
