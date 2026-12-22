@@ -1042,7 +1042,7 @@ static VAStatus av1_process_tiles(struct v4l2r_context *ctx,
 	struct av1_context *codec = ctx->codec_priv;
 	uint32_t base = ctx->pic.output ? ctx->pic.output->bytesused : 0;
 	unsigned int pending = codec->nb_va_slices - codec->slices_consumed;
-	VAStatus status;
+	size_t bytes = v4l2r_buffer_bytes(buf);
 
 	if (codec->num_tiles + pending > V4L2_AV1_MAX_TILE_COUNT)
 		return VA_STATUS_ERROR_OPERATION_FAILED;
@@ -1056,6 +1056,13 @@ static VAStatus av1_process_tiles(struct v4l2r_context *ctx,
 		const VASliceParameterBufferAV1 *va_slice =
 			&codec->va_slices[codec->slices_consumed];
 
+		/* The client's: a tile lies in its own data, as a slice does
+		 * in h264.c and hevc.c. */
+		if (va_slice->slice_data_offset > bytes ||
+		    va_slice->slice_data_size >
+		    bytes - va_slice->slice_data_offset)
+			return VA_STATUS_ERROR_INVALID_BUFFER;
+
 		codec->tiles[codec->num_tiles] =
 			(struct v4l2_ctrl_av1_tile_group_entry) {
 			.tile_offset = base + va_slice->slice_data_offset,
@@ -1068,13 +1075,7 @@ static VAStatus av1_process_tiles(struct v4l2r_context *ctx,
 		codec->slices_consumed++;
 	}
 
-	status = v4l2r_append_output(ctx, buf->data,
-				     (size_t)buf->element_size *
-				     buf->nb_elements);
-	if (status != VA_STATUS_SUCCESS)
-		return status;
-
-	return VA_STATUS_SUCCESS;
+	return v4l2r_append_output(ctx, buf->data, bytes);
 }
 
 /*
