@@ -984,10 +984,20 @@ targets:
 		/* A picture of the session taken over stays its own. */
 		if (surface->ctx == ctx && surface->capture_index >= 0)
 			continue;
-		if (surface->ctx || surface->capture_index != -1)
-			v4l2r_log("overwriting surface 0x%x, has_ctx %s index %d\n",
-				  surface->id, surface->ctx ? "Y" : "N",
+		/*
+		 * Another live context's: that one ends what it still does to
+		 * the surface and lets its CAPTURE buffer go, as when the
+		 * surface is destroyed. It would keep a pointer otherwise.
+		 */
+		if (surface->ctx && surface->ctx != ctx) {
+			v4l2r_log("taking surface 0x%x (CAPTURE buffer #%d) "
+				  "from another context\n", surface->id,
 				  surface->capture_index);
+			v4l2r_surface_ready(surface);
+			if (surface->ctx && surface->capture_index >= 0)
+				v4l2r_context_release_capture(surface->ctx,
+							      surface->capture_index);
+		}
 		surface->ctx = ctx;
 		surface->capture_index = -1;
 	}
