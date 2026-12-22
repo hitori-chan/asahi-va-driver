@@ -105,6 +105,19 @@ VAStatus v4l2r_CreateImage(VADriverContextP va_ctx, VAImageFormat *format,
 	if (format->fourcc != VA_FOURCC_NV12 && format->fourcc != VA_FOURCC_P010)
 		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
 
+	/* What a VAImage can say: 16-bit sides and a 32-bit size. */
+	if (width <= 0 || height <= 0 || width > UINT16_MAX ||
+	    height > UINT16_MAX)
+		return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+	pitch = (unsigned int)width;
+	if (format->fourcc == VA_FOURCC_P010)
+		pitch *= 2;
+	pitch = (pitch + 63) & ~63u;
+	if ((uint64_t)pitch * (height + (height + 1) / 2) > UINT32_MAX)
+		return VA_STATUS_ERROR_INVALID_PARAMETER;
+	chroma_offset = pitch * height;
+
 	pthread_mutex_lock(&drv->mutex);
 	image_id = v4l2r_handles_alloc(&drv->images, sizeof(*image_object));
 	image_object = V4L2R_IMAGE(drv, image_id);
@@ -115,12 +128,6 @@ VAStatus v4l2r_CreateImage(VADriverContextP va_ctx, VAImageFormat *format,
 	memset(image, 0, sizeof(*image));
 	image->image_id = image_id;
 	image->format = *format;
-
-	pitch = (unsigned int)width;
-	if (format->fourcc == VA_FOURCC_P010)
-		pitch *= 2;
-	pitch = (pitch + 63) & ~63u;
-	chroma_offset = pitch * height;
 
 	status = image_setup_layout(image, format->fourcc, width, height,
 				    pitch, chroma_offset);
