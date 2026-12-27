@@ -642,7 +642,8 @@ static VAStatus decode_frame(struct v4l2r_context *ctx,
  * older picture: the kernel then refuses the AV1 frames that need the lost one,
  * as after a loss of its own. VP9's state is in no surface: vp9_end_picture()
  * waits for a frame that resets it. The surface is ready, no decode of it is
- * coming. A buffer still queued stays: its decode writes the surface's memory.
+ * coming. An older decode into its memory, and the frames that read that, are
+ * waited for, as before a new one: what held them up fails the picture as well.
  */
 void v4l2r_picture_lost(struct v4l2r_context *ctx, struct v4l2r_surface *surface)
 {
@@ -658,8 +659,11 @@ void v4l2r_picture_lost(struct v4l2r_context *ctx, struct v4l2r_surface *surface
 		return;
 
 	if (surface->ctx && surface->capture_index >= 0) {
-		v4l2r_reap_capture(ctx);
-		if (ctx->queued_capture & (UINT64_C(1) << surface->capture_index))
+		int index = surface->capture_index;
+
+		if (v4l2r_sync_capture(ctx, index) != VA_STATUS_SUCCESS ||
+		    v4l2r_wait_completed(ctx, ctx->captures[index].last_ref_seq) !=
+		    VA_STATUS_SUCCESS)
 			return;
 		v4l2r_surface_release_capture(ctx->drv, surface);
 	}
@@ -673,10 +677,13 @@ VAStatus v4l2r_decode(struct v4l2r_context *ctx,
 	VAStatus status;
 
 	status = decode_frame(ctx, controls, count, first_slice, last_slice);
-	if (status == VA_STATUS_SUCCESS)
+	if (status == VA_STATUS_SUCCESS) {
 		ctx->picture_lost = false;
-	else
+		ctx->failures = 0;
+	} else {
+		ctx->failures++;
 		v4l2r_picture_lost(ctx, ctx->pic.target);
+	}
 
 	return status;
 }

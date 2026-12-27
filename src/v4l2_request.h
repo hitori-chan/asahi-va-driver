@@ -383,6 +383,8 @@ struct v4l2r_context {
 	/* A picture failed before the kernel had it, and none was decoded since
 	 * (v4l2r_picture_lost()). */
 	bool picture_lost;
+	/* The pictures in a row that v4l2r_decode() failed. */
+	unsigned int failures;
 	/* The kernel does not set the size of the running session. */
 	bool size_kept;
 	/* Taken over from a destroyed context, no picture decoded since. */
@@ -538,6 +540,17 @@ VAStatus v4l2r_decode(struct v4l2r_context *ctx,
 /* A picture into the surface (or NULL) failed before the kernel had it. */
 void v4l2r_picture_lost(struct v4l2r_context *ctx,
 			struct v4l2r_surface *surface);
+
+/*
+ * More than one picture lost: the pictures fail one after another, or none was
+ * ever decoded. The client is told of each then, so that a player goes over to
+ * software decoding (mpv after three errors in a row), where it is not of what
+ * one lost picture leaves undecoded.
+ */
+static inline bool v4l2r_decode_failing(const struct v4l2r_context *ctx)
+{
+	return ctx->failures > 1 || (ctx->picture_lost && !ctx->submitted);
+}
 
 /* Block until the CAPTURE buffer of the surface has been dequeued. */
 VAStatus v4l2r_sync_capture(struct v4l2r_context *ctx, int capture_index);

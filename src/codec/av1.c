@@ -1291,6 +1291,11 @@ static VAStatus av1_end_picture(struct v4l2r_context *ctx)
 		ctx->pic.target->status = VASurfaceRendering;
 	}
 
+	/* A held frame's failure is found too late to tell the client: not held
+	 * while they fail, each has its own error. */
+	if (v4l2r_decode_failing(ctx))
+		return av1_submit_pending(ctx, codec->pend_fallback);
+
 	return VA_STATUS_SUCCESS;
 }
 
