@@ -487,8 +487,12 @@ static bool capture_follow_surface(struct v4l2r_context *ctx,
 	unsigned int width = surface->va.width, height = surface->va.height;
 	bool held;
 
-	/* the kernel sets the size of a running VP9 or AV1 session alone */
-	if (!ctx->streaming || !ctx->codec->session_outlives_context ||
+	/*
+	 * The kernel sets the size of a VP9 or AV1 session alone, once its
+	 * CAPTURE format is chosen: for the first picture too, whose layout the
+	 * next ones share.
+	 */
+	if (!ctx->capture_chosen || !ctx->codec->session_outlives_context ||
 	    ctx->size_kept || pix->pixelformat == V4L2_PIX_FMT_APPLE_AX12)
 		return true;
 
@@ -826,7 +830,8 @@ static int context_resize(struct v4l2r_context *ctx, unsigned int width,
 	if (ret == -EBUSY) {
 		ctx->picture_width = old_width;
 		ctx->picture_height = old_height;
-		ctx->size_kept = true;
+		/* or it waited too long for a frame of ours: asked again */
+		ctx->size_kept = ctx->completed >= ctx->submitted;
 		return 0;
 	}
 
