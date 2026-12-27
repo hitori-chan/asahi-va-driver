@@ -454,36 +454,52 @@ static int find_cap(struct v4l2r_context *ctx)
 	return -1;
 }
 
-static bool context_resize(struct v4l2r_context *ctx, unsigned int width,
-			   unsigned int height);
+static int context_resize(struct v4l2r_context *ctx, unsigned int width,
+			  unsigned int height);
 
 /*
- * A surface whose memory the client holds (exported, or an image derived from
- * it) keeps its layout. Made for another size than the session has now, it is
- * decoded into at its own: the decoder takes a frame smaller than its formats.
- * A client with one pool at its largest size does this; FFmpeg makes a new
- * pool at each size, and Chromium destroys its own. Not in Interchange, whose
- * layout is the picture's (ix_grid_fits()).
+ * The session's size follows a surface that its layout does not serve: the
+ * decoder takes a frame smaller than its formats. A client with one pool at
+ * its largest size has these after a stream shrank (FFmpeg makes a new pool at
+ * each size, and Chromium destroys its own):
+ *  - a surface whose memory it holds (exported, or an image derived from it),
+ *    which keeps the layout it was made with;
+ *  - any other, whose memory must have room for the size it was created with,
+ *    as vaGetImage() reads all of it.
+ * Not in Interchange, whose layout is the picture's (ix_grid_fits()).
  */
-static bool capture_follow_held(struct v4l2r_context *ctx,
-				const struct v4l2r_surface *surface)
+static bool capture_follow_surface(struct v4l2r_context *ctx,
+				   const struct v4l2r_surface *surface)
 {
 	const struct v4l2_pix_format_mplane *pix = &ctx->capture_format.fmt.pix_mp;
+	unsigned int width = surface->va.width, height = surface->va.height;
 	bool held;
 
-	pthread_mutex_lock(&ctx->drv->mutex);
-	held = surface->exported || surface->derived;
-	pthread_mutex_unlock(&ctx->drv->mutex);
-
-	if (!held || !ctx->streaming || !surface->nb_planes ||
-	    surface->pixelformat != pix->pixelformat ||
-	    pix->pixelformat == V4L2_PIX_FMT_APPLE_AX12 ||
-	    (surface->width == pix->width && surface->height == pix->height) ||
-	    surface->width < ctx->context_width ||
-	    surface->height < ctx->context_height)
+	/* the kernel sets the size of a running VP9 or AV1 session alone */
+	if (!ctx->streaming || !ctx->codec->session_outlives_context ||
+	    ctx->size_kept || pix->pixelformat == V4L2_PIX_FMT_APPLE_AX12)
 		return true;
 
-	return context_resize(ctx, surface->width, surface->height);
+	pthread_mutex_lock(&ctx->drv->mutex);
+	held = surface->nb_planes && (surface->exported || surface->derived) &&
+	       surface->pixelformat == pix->pixelformat;
+	pthread_mutex_unlock(&ctx->drv->mutex);
+
+	if (held) {
+		width = surface->width;
+		height = surface->height;
+		if (width == pix->width && height == pix->height)
+			return true;
+	} else if (width <= pix->width && height <= pix->height) {
+		return true;
+	}
+
+	/* no smaller than the frame */
+	if (width < ctx->context_width || height < ctx->context_height)
+		return true;
+
+	/* a size the decoder does not take leaves the session as it is */
+	return context_resize(ctx, width, height) != -EIO;
 }
 
 /*
@@ -509,7 +525,7 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 	/* Refresh the completion counter with anything already finished. */
 	v4l2r_reap_capture(ctx);
 
-	if (!capture_follow_held(ctx, surface))
+	if (!capture_follow_surface(ctx, surface))
 		return -1;
 
 	/* Bound at a larger size, its buffer takes no smaller memory. */
@@ -769,27 +785,30 @@ static bool ix_grid_fits(const struct v4l2r_context *ctx, int width,
 
 /*
  * Set the session's formats to a new size with its buffers kept, no frame
- * being queued. False when the decoder does not take the size, or the session
- * has its formats no longer, and must be closed; a kernel that keeps a
- * streaming instance's formats leaves it as it was.
+ * being queued. 0 too from a kernel that keeps a streaming instance's formats
+ * (size_kept), the session as it was; -EINVAL, the same, for a size that the
+ * decoder does not take; -EIO when the session has its formats no longer.
  */
-static bool context_resize(struct v4l2r_context *ctx, unsigned int width,
-			   unsigned int height)
+static int context_resize(struct v4l2r_context *ctx, unsigned int width,
+			  unsigned int height)
 {
 	unsigned int old_width = ctx->picture_width;
 	unsigned int old_height = ctx->picture_height;
 	int ret;
 
 	if (width == old_width && height == old_height)
-		return true;
-
-	v4l2r_wait_completed(ctx, ctx->submitted);
+		return 0;
 
 	ctx->picture_width = width;
 	ctx->picture_height = height;
 	/* S_FMT would clamp it, and each frame be refused */
-	if (!try_framesize(ctx, ctx->codec->pixelformat))
-		return false;
+	if (!try_framesize(ctx, ctx->codec->pixelformat)) {
+		ctx->picture_width = old_width;
+		ctx->picture_height = old_height;
+		return -EINVAL;
+	}
+
+	v4l2r_wait_completed(ctx, ctx->submitted);
 
 	/* the size of the buffers there are */
 	ret = set_format(ctx, ctx->output_format.type, ctx->codec->pixelformat,
@@ -797,7 +816,8 @@ static bool context_resize(struct v4l2r_context *ctx, unsigned int width,
 	if (ret == -EBUSY) {
 		ctx->picture_width = old_width;
 		ctx->picture_height = old_height;
-		return true;
+		ctx->size_kept = true;
+		return 0;
 	}
 
 	if (ret < 0 ||
@@ -807,11 +827,11 @@ static bool context_resize(struct v4l2r_context *ctx, unsigned int width,
 	    ioctl(ctx->video_fd, VIDIOC_G_FMT, &ctx->capture_format) < 0 ||
 	    ctx->output_format.fmt.pix_mp.width < width ||
 	    ctx->output_format.fmt.pix_mp.height < height)
-		return false;
+		return -EIO;
 
 	v4l2r_log("the %ux%u %s session goes on at %ux%u\n", old_width,
 		  old_height, ctx->codec->name, width, height);
-	return true;
+	return 0;
 }
 
 /*
@@ -899,7 +919,7 @@ static struct v4l2r_context *context_unpark(struct v4l2r_driver *drv,
 
 	if (ctx->profile != config->profile || ctx->codec != config->codec ||
 	    width <= 0 || height <= 0 ||
-	    !context_resize(ctx, width, height) ||
+	    context_resize(ctx, width, height) < 0 ||
 	    (unsigned int)width > ctx->picture_width ||
 	    (unsigned int)height > ctx->picture_height ||
 	    !ix_grid_fits(ctx, width, height)) {

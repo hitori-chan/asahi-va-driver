@@ -375,6 +375,8 @@ struct v4l2r_context {
 	/* A frame's reference was no picture of this session (logged once). */
 	bool ref_missing;
 
+	/* The kernel does not set the size of the running session. */
+	bool size_kept;
 	/* Taken over from a destroyed context, no picture decoded since. */
 	bool taken_over;
 	/* While parked: the thread that destroyed the context, and the next
