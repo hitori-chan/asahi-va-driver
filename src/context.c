@@ -616,21 +616,6 @@ void v4l2r_context_close_parked(struct v4l2r_driver *drv)
 		context_close(ctx);
 }
 
-static void context_close_parked_if_unused(struct v4l2r_context *ctx)
-{
-	struct v4l2r_driver *drv = ctx->drv;
-	bool unused;
-
-	pthread_mutex_lock(&drv->mutex);
-	unused = drv->parked == ctx && !context_has_pictures(ctx);
-	if (unused)
-		drv->parked = NULL;
-	pthread_mutex_unlock(&drv->mutex);
-
-	if (unused)
-		context_close(ctx);
-}
-
 /*
  * Park a destroyed context's session: its id goes, the object and its
  * pictures' CAPTURE buffers stay. Surfaces given to it but never decoded into
@@ -748,6 +733,9 @@ static struct v4l2r_context *context_unpark(struct v4l2r_driver *drv,
 
 void v4l2r_context_release_capture(struct v4l2r_context *ctx, int index)
 {
+	struct v4l2r_driver *drv = ctx->drv;
+	bool unused;
+
 	if (index < 0 || index >= (int)ctx->nb_captures)
 		return;
 
@@ -761,9 +749,20 @@ void v4l2r_context_release_capture(struct v4l2r_context *ctx, int index)
 	v4l2r_trace("release surface 0x%08x, orphan CAPTURE buffer #%d\n",
 		  ctx->captures[index].surface->id, index);
 
+	/*
+	 * A parked session closes with its last picture. Under one lock: of two
+	 * threads that let the last two go, the one that finds none left closes
+	 * it, and the other reads nothing of it any more.
+	 */
+	pthread_mutex_lock(&drv->mutex);
 	capture_buffer_cleanup(&ctx->captures[index]);
+	unused = drv->parked == ctx && !context_has_pictures(ctx);
+	if (unused)
+		drv->parked = NULL;
+	pthread_mutex_unlock(&drv->mutex);
 
-	context_close_parked_if_unused(ctx);
+	if (unused)
+		context_close(ctx);
 }
 
 void v4l2r_flush_surface(struct v4l2r_surface *surface)
