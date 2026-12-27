@@ -380,6 +380,8 @@ struct v4l2r_context {
 	unsigned int users;
 	pthread_cond_t unused;
 
+	/* A picture failed before the kernel had it (v4l2r_decode()). */
+	bool picture_lost;
 	/* The kernel does not set the size of the running session. */
 	bool size_kept;
 	/* Taken over from a destroyed context, no picture decoded since. */

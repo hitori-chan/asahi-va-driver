@@ -22,6 +22,7 @@
 #include <linux/videodev2.h>
 
 #include "v4l2_request.h"
+#include "codec/codec.h"
 
 /* Room kept at the tail of the OUTPUT buffer, zeroed before submission. */
 #define V4L2R_BITSTREAM_PADDING	64
@@ -596,9 +597,10 @@ fail:
 	return VA_STATUS_ERROR_OPERATION_FAILED;
 }
 
-VAStatus v4l2r_decode(struct v4l2r_context *ctx,
-		      struct v4l2_ext_control *controls, unsigned int count,
-		      bool first_slice, bool last_slice)
+static VAStatus decode_frame(struct v4l2r_context *ctx,
+			     struct v4l2_ext_control *controls,
+			     unsigned int count, bool first_slice,
+			     bool last_slice)
 {
 	VAStatus status;
 
@@ -630,4 +632,32 @@ VAStatus v4l2r_decode(struct v4l2r_context *ctx,
 		return queue_decode(ctx, controls, count, true, true);
 
 	return queue_decode(ctx, controls, count, first_slice, last_slice);
+}
+
+/*
+ * A picture that fails here is a loss that the kernel does not see. The VP9 and
+ * AV1 frames after it are coded with what it would have left behind: they are
+ * parsed wrong, and the decoder may stop for two seconds, every client's. So
+ * its surface loses its CAPTURE buffer, whose timestamp names an older picture:
+ * the kernel then refuses the AV1 frames that need the lost one, as after a loss
+ * of its own. VP9's state is in no surface: vp9_end_picture() waits for a frame
+ * that resets it.
+ */
+VAStatus v4l2r_decode(struct v4l2r_context *ctx,
+		      struct v4l2_ext_control *controls, unsigned int count,
+		      bool first_slice, bool last_slice)
+{
+	struct v4l2r_surface *target = ctx->pic.target;
+	VAStatus status;
+
+	status = decode_frame(ctx, controls, count, first_slice, last_slice);
+	if (status == VA_STATUS_SUCCESS || !ctx->codec->session_outlives_context)
+		return status;
+
+	ctx->picture_lost = true;
+	if (target && target->ctx == ctx && target->capture_index >= 0 &&
+	    !(ctx->queued_capture & (UINT64_C(1) << target->capture_index)))
+		v4l2r_surface_release_capture(ctx->drv, target);
+
+	return status;
 }
