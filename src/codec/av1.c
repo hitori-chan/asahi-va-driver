@@ -1275,7 +1275,7 @@ static VAStatus av1_end_picture(struct v4l2r_context *ctx)
 		struct v4l2r_surface *dst = codec->cur_job.dst;
 
 		if (dst->ctx != ctx)
-			v4l2r_surface_unpark(dst);
+			v4l2r_surface_unpark(ctx->drv, dst);
 		if (dst->ctx && dst->ctx != ctx) {
 			v4l2r_log("av1: display picture 0x%x belongs to another "
 				  "context\n", dst->id);

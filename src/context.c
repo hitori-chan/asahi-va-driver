@@ -457,6 +457,18 @@ static int find_cap(struct v4l2r_context *ctx)
 static int context_resize(struct v4l2r_context *ctx, unsigned int width,
 			  unsigned int height);
 
+/* Take a surface's buffer from it; the surface stays the context's. */
+static void capture_unbind(struct v4l2r_context *ctx, int index)
+{
+	struct v4l2r_capture_buffer *capture = &ctx->captures[index];
+
+	pthread_mutex_lock(&ctx->drv->mutex);
+	if (capture->surface)
+		capture->surface->capture_index = -1;
+	capture->surface = NULL;
+	pthread_mutex_unlock(&ctx->drv->mutex);
+}
+
 /*
  * The session's size follows a surface that its layout does not serve: the
  * decoder takes a frame smaller than its formats. A client with one pool at
@@ -532,8 +544,8 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 	if (index >= 0 && ctx->captures[index].size >
 				  capture_format_bytes(&ctx->capture_format)) {
 		capture_wait_idle(ctx, index);
-		ctx->captures[index].surface = NULL;
-		surface->capture_index = index = -1;
+		capture_unbind(ctx, index);
+		index = -1;
 	}
 	bound = index >= 0;
 
@@ -550,9 +562,11 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 				return index;
 		}
 
+		pthread_mutex_lock(&ctx->drv->mutex);
 		ctx->captures[index].surface = surface;
 		surface->ctx = ctx;
 		surface->capture_index = index;
+		pthread_mutex_unlock(&ctx->drv->mutex);
 
 		/*
 		 * prepare the surface after setting ctx and index so it uses
@@ -563,8 +577,7 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 		    v4l2r_surface_prepare(ctx->drv, surface, false)) {
 			/* Bound without memory, the buffer could never be
 			 * queued; leave it free for the next surface. */
-			ctx->captures[index].surface = NULL;
-			surface->capture_index = -1;
+			capture_unbind(ctx, index);
 			return -1;
 		}
 
@@ -715,24 +728,21 @@ void v4l2r_context_close_parked(struct v4l2r_driver *drv)
 	} while (ctx);
 }
 
-void v4l2r_surface_unpark(struct v4l2r_surface *surface)
+void v4l2r_surface_unpark(struct v4l2r_driver *drv,
+			  struct v4l2r_surface *surface)
 {
-	struct v4l2r_context *ctx = surface->ctx;
 	struct v4l2r_context *parked;
 
-	if (!ctx || surface->capture_index < 0)
-		return;
-
-	pthread_mutex_lock(&ctx->drv->mutex);
-	for (parked = ctx->drv->parked; parked; parked = parked->parked_next)
-		if (parked == ctx)
+	pthread_mutex_lock(&drv->mutex);
+	for (parked = drv->parked; parked; parked = parked->parked_next)
+		if (parked == surface->ctx && surface->capture_index >= 0)
 			break;
-	pthread_mutex_unlock(&ctx->drv->mutex);
+	pthread_mutex_unlock(&drv->mutex);
 	if (!parked)
 		return;
 
-	v4l2r_surface_ready(surface);
-	v4l2r_context_release_capture(ctx, surface->capture_index);
+	v4l2r_surface_ready(drv, surface);
+	v4l2r_surface_release_capture(drv, surface);
 }
 
 /*
@@ -935,23 +945,41 @@ static struct v4l2r_context *context_unpark(struct v4l2r_driver *drv,
 	return ctx;
 }
 
-void v4l2r_context_release_capture(struct v4l2r_context *ctx, int index)
+struct v4l2r_context *v4l2r_surface_context_get(struct v4l2r_driver *drv,
+						const struct v4l2r_surface *surface,
+						int *index)
+{
+	struct v4l2r_context *ctx;
+
+	pthread_mutex_lock(&drv->mutex);
+	ctx = surface->ctx;
+	*index = ctx ? surface->capture_index : -1;
+	if (ctx)
+		ctx->users++;
+	pthread_mutex_unlock(&drv->mutex);
+
+	return ctx;
+}
+
+void v4l2r_context_put(struct v4l2r_context *ctx)
 {
 	struct v4l2r_driver *drv = ctx->drv;
-	bool unused;
 
-	if (index < 0 || index >= (int)ctx->nb_captures)
-		return;
+	pthread_mutex_lock(&drv->mutex);
+	if (!--ctx->users)
+		pthread_cond_broadcast(&ctx->unused);
+	pthread_mutex_unlock(&drv->mutex);
+}
 
-	/* Only owned buffers transition to free; ignore an already-free one. */
-	if (!ctx->captures[index].surface)
-		return;
-
-	/* Orphan the buffer for later recycling. It keeps its last_ref_seq so
-	 * a future decode that recycles it still waits out any frame that
-	 * referenced its contents. */
-	v4l2r_trace("release surface 0x%08x, orphan CAPTURE buffer #%d\n",
-		  ctx->captures[index].surface->id, index);
+/* Orphan the surface's CAPTURE buffer for later recycling. It keeps its
+ * last_ref_seq so a future decode that recycles it still waits out any frame
+ * that referenced its contents. */
+void v4l2r_surface_release_capture(struct v4l2r_driver *drv,
+				   struct v4l2r_surface *surface)
+{
+	struct v4l2r_context *ctx;
+	bool unused = false;
+	int index;
 
 	/*
 	 * A parked session closes with its last picture. Under one lock: of two
@@ -959,24 +987,36 @@ void v4l2r_context_release_capture(struct v4l2r_context *ctx, int index)
 	 * it, and the other reads nothing of it any more.
 	 */
 	pthread_mutex_lock(&drv->mutex);
-	capture_buffer_cleanup(&ctx->captures[index]);
-	unused = !context_has_pictures(ctx) && parked_remove(drv, ctx);
+	ctx = surface->ctx;
+	index = surface->capture_index;
+	if (ctx && index >= 0) {
+		v4l2r_trace("release surface 0x%08x, orphan CAPTURE buffer #%d\n",
+			    surface->id, index);
+		capture_buffer_cleanup(&ctx->captures[index]);
+		unused = !context_has_pictures(ctx) && parked_remove(drv, ctx);
+	}
 	pthread_mutex_unlock(&drv->mutex);
 
 	if (unused)
 		context_close(ctx);
 }
 
-void v4l2r_flush_surface(struct v4l2r_surface *surface)
+void v4l2r_flush_surface(struct v4l2r_driver *drv,
+			 struct v4l2r_surface *surface)
 {
-	struct v4l2r_context *ctx = surface ? surface->ctx : NULL;
+	struct v4l2r_context *ctx;
+	int index;
 
-	if (!ctx || !ctx->codec || !ctx->codec->flush)
+	ctx = v4l2r_surface_context_get(drv, surface, &index);
+	if (!ctx)
 		return;
 
-	pthread_mutex_lock(&ctx->picture_mutex);
-	ctx->codec->flush(ctx, surface);
-	pthread_mutex_unlock(&ctx->picture_mutex);
+	if (ctx->codec && ctx->codec->flush) {
+		pthread_mutex_lock(&ctx->picture_mutex);
+		ctx->codec->flush(ctx, surface);
+		pthread_mutex_unlock(&ctx->picture_mutex);
+	}
+	v4l2r_context_put(ctx);
 }
 
 VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
@@ -1114,6 +1154,7 @@ VAStatus v4l2r_CreateContext(VADriverContextP va_ctx, VAConfigID config_id,
 	ctx->media_fd = -1;
 	pthread_mutex_init(&ctx->mutex, NULL);
 	pthread_mutex_init(&ctx->picture_mutex, NULL);
+	pthread_cond_init(&ctx->unused, NULL);
 	for (unsigned int i = 0; i < V4L2R_OUTPUT_BUFFERS; i++)
 		ctx->output[i].request_fd = -1;
 
@@ -1287,10 +1328,8 @@ targets:
 			v4l2r_log("taking surface 0x%x (CAPTURE buffer #%d) "
 				  "from another context\n", surface->id,
 				  surface->capture_index);
-			v4l2r_surface_ready(surface);
-			if (surface->ctx && surface->capture_index >= 0)
-				v4l2r_context_release_capture(surface->ctx,
-							      surface->capture_index);
+			v4l2r_surface_ready(drv, surface);
+			v4l2r_surface_release_capture(drv, surface);
 		}
 		surface->ctx = ctx;
 		surface->capture_index = -1;
@@ -1312,9 +1351,26 @@ static void context_teardown(struct v4l2r_context *ctx)
 	unsigned int iter = 0;
 	struct v4l2r_surface *surface;
 
-	if (ctx->video_fd >= 0 && ctx->streaming) {
+	/* its frames first: a surface let go is taken for finished */
+	if (ctx->video_fd >= 0 && ctx->streaming)
 		v4l2r_wait_completed(ctx, ctx->submitted);
 
+	/* The surfaces, those attached but never bound too. No other thread
+	 * finds the context any more; wait for those that hold it. */
+	pthread_mutex_lock(&drv->mutex);
+	for (unsigned int i = 0; i < ctx->nb_captures; i++)
+		capture_buffer_cleanup(&ctx->captures[i]);
+	while ((surface = v4l2r_handles_next(&drv->surfaces, &iter, NULL))) {
+		if (surface->ctx == ctx) {
+			surface->ctx = NULL;
+			surface->capture_index = -1;
+		}
+	}
+	while (ctx->users)
+		pthread_cond_wait(&ctx->unused, &drv->mutex);
+	pthread_mutex_unlock(&drv->mutex);
+
+	if (ctx->video_fd >= 0 && ctx->streaming) {
 		type = ctx->output_format.type;
 		ioctl(ctx->video_fd, VIDIOC_STREAMOFF, &type);
 		type = ctx->capture_format.type;
@@ -1326,19 +1382,6 @@ static void context_teardown(struct v4l2r_context *ctx)
 	for (unsigned int i = 0; i < V4L2R_OUTPUT_BUFFERS; i++)
 		output_buffer_cleanup(ctx, &ctx->output[i]);
 
-	for (unsigned int i = 0; i < ctx->nb_captures; i++)
-		capture_buffer_cleanup(&ctx->captures[i]);
-
-	/* Detach surfaces that were attached but never bound. */
-	pthread_mutex_lock(&drv->mutex);
-	while ((surface = v4l2r_handles_next(&drv->surfaces, &iter, NULL))) {
-		if (surface->ctx == ctx) {
-			surface->ctx = NULL;
-			surface->capture_index = -1;
-		}
-	}
-	pthread_mutex_unlock(&drv->mutex);
-
 	if (ctx->video_fd >= 0)
 		close(ctx->video_fd);
 	if (ctx->media_fd >= 0)
@@ -1349,6 +1392,7 @@ static void context_teardown(struct v4l2r_context *ctx)
 	free(ctx->codec_priv);
 	pthread_mutex_destroy(&ctx->mutex);
 	pthread_mutex_destroy(&ctx->picture_mutex);
+	pthread_cond_destroy(&ctx->unused);
 }
 
 VAStatus v4l2r_DestroyContext(VADriverContextP va_ctx, VAContextID context_id)
@@ -1404,7 +1448,7 @@ VAStatus v4l2r_BeginPicture(VADriverContextP va_ctx, VAContextID context_id,
 	if (!surface)
 		return VA_STATUS_ERROR_INVALID_SURFACE;
 	if (surface->ctx != ctx)
-		v4l2r_surface_unpark(surface);
+		v4l2r_surface_unpark(drv, surface);
 	if (surface->ctx && surface->ctx != ctx)
 		return VA_STATUS_ERROR_SURFACE_BUSY;
 

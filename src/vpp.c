@@ -677,7 +677,7 @@ VAStatus vpp_ctx_end_picture(struct v4l2r_context *ctx)
 
 	/* The exported dma-buf carries no fence: wait for the source pixels
 	 * (a held-back decode, the decode itself, a pending conversion). */
-	status = v4l2r_surface_ready(src);
+	status = v4l2r_surface_ready(ctx->drv, src);
 	if (status != VA_STATUS_SUCCESS)
 		return status;
 

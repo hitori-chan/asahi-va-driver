@@ -375,6 +375,11 @@ struct v4l2r_context {
 	/* A frame's reference was no picture of this session (logged once). */
 	bool ref_missing;
 
+	/* Threads that hold it (v4l2r_surface_context_get()), and their end;
+	 * driver mutex. */
+	unsigned int users;
+	pthread_cond_t unused;
+
 	/* The kernel does not set the size of the running session. */
 	bool size_kept;
 	/* Taken over from a destroyed context, no picture decoded since. */
@@ -387,7 +392,19 @@ struct v4l2r_context {
 
 /* Submit any decode a codec is holding back for this surface (no-op unless
  * the surface belongs to a context whose codec defers submission). */
-void v4l2r_flush_surface(struct v4l2r_surface *surface);
+void v4l2r_flush_surface(struct v4l2r_driver *drv,
+			 struct v4l2r_surface *surface);
+
+/*
+ * The surface's context, held, and the CAPTURE buffer it has there (-1: none);
+ * NULL without one. Another thread may end the context, or its session, at any
+ * time: what is not that context's own thread follows surface->ctx through this
+ * alone. The end waits for v4l2r_context_put(). Driver mutex not held.
+ */
+struct v4l2r_context *v4l2r_surface_context_get(struct v4l2r_driver *drv,
+						const struct v4l2r_surface *surface,
+						int *index);
+void v4l2r_context_put(struct v4l2r_context *ctx);
 
 struct v4l2r_driver {
 	struct v4l2r_handles configs;
@@ -536,7 +553,8 @@ VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
 				    struct v4l2r_surface *surface);
 
 /* Return a destroyed surface's CAPTURE buffer to the orphan free list. */
-void v4l2r_context_release_capture(struct v4l2r_context *ctx, int index);
+void v4l2r_surface_release_capture(struct v4l2r_driver *drv,
+				   struct v4l2r_surface *surface);
 /* Close the parked decode sessions (driver mutex not held). */
 void v4l2r_context_close_parked(struct v4l2r_driver *drv);
 
@@ -547,13 +565,15 @@ void v4l2r_context_check_taken_over(struct v4l2r_context *ctx,
 				    unsigned int count);
 
 /* Let a surface of a parked session go, for a context that decodes into it. */
-void v4l2r_surface_unpark(struct v4l2r_surface *surface);
+void v4l2r_surface_unpark(struct v4l2r_driver *drv,
+			  struct v4l2r_surface *surface);
 
 /* --- surface helpers (surface.c) --- */
 
 /* Make a surface's pixels available for reading: submit a held-back decode,
  * wait for the decode itself and for any pending format conversion. */
-VAStatus v4l2r_surface_ready(struct v4l2r_surface *surface);
+VAStatus v4l2r_surface_ready(struct v4l2r_driver *drv,
+			     struct v4l2r_surface *surface);
 
 const struct v4l2r_codec *v4l2r_codec_for_profile(VAProfile profile);
 const struct v4l2r_codec **v4l2r_codec_list(unsigned int *count);

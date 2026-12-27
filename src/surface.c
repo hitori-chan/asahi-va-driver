@@ -158,10 +158,8 @@ VAStatus v4l2r_DestroySurfaces(VADriverContextP va_ctx, VASurfaceID *surface_lis
 		if (!surface)
 			return VA_STATUS_ERROR_INVALID_SURFACE;
 
-		v4l2r_surface_ready(surface);
-		if (surface->ctx && surface->capture_index >= 0)
-			v4l2r_context_release_capture(surface->ctx,
-						      surface->capture_index);
+		v4l2r_surface_ready(drv, surface);
+		v4l2r_surface_release_capture(drv, surface);
 
 		surface_unmap(surface);
 		pthread_mutex_destroy(&surface->mutex);
@@ -196,7 +194,7 @@ VAStatus v4l2r_SyncSurface(VADriverContextP va_ctx, VASurfaceID render_target)
 	if (!surface)
 		return VA_STATUS_ERROR_INVALID_SURFACE;
 
-	return v4l2r_surface_ready(surface);
+	return v4l2r_surface_ready(drv, surface);
 }
 
 VAStatus v4l2r_QuerySurfaceStatus(VADriverContextP va_ctx,
@@ -205,17 +203,22 @@ VAStatus v4l2r_QuerySurfaceStatus(VADriverContextP va_ctx,
 {
 	struct v4l2r_driver *drv = v4l2r_driver(va_ctx);
 	struct v4l2r_surface *surface;
+	struct v4l2r_context *ctx;
+	int index;
 
 	surface = V4L2R_SURFACE_GET(drv, render_target);
 	if (!surface)
 		return VA_STATUS_ERROR_INVALID_SURFACE;
 
 	/* A frame held back for reordering reports rendering until submitted. */
-	v4l2r_flush_surface(surface);
+	v4l2r_flush_surface(drv, surface);
 
-	if (surface->ctx && surface->capture_index >= 0 &&
-	    surface->status == VASurfaceRendering)
-		v4l2r_reap_capture(surface->ctx);
+	ctx = v4l2r_surface_context_get(drv, surface, &index);
+	if (ctx) {
+		if (index >= 0 && surface->status == VASurfaceRendering)
+			v4l2r_reap_capture(ctx);
+		v4l2r_context_put(ctx);
+	}
 
 	/* Ready: the client may hand it to another device now. */
 	if (surface->status == VASurfaceReady)
@@ -298,23 +301,30 @@ VAStatus v4l2r_QuerySurfaceAttributes(VADriverContextP va_ctx, VAConfigID config
  * back for reordering, wait for the decode itself, then for any pending
  * format conversion into the backing.
  */
-VAStatus v4l2r_surface_ready(struct v4l2r_surface *surface)
+VAStatus v4l2r_surface_ready(struct v4l2r_driver *drv,
+			     struct v4l2r_surface *surface)
 {
-	VAStatus status;
+	struct v4l2r_context *ctx;
+	VAStatus status = VA_STATUS_SUCCESS;
+	int index;
 
-	v4l2r_flush_surface(surface);
+	v4l2r_flush_surface(drv, surface);
 
-	if (!surface->ctx || surface->capture_index < 0)
+	ctx = v4l2r_surface_context_get(drv, surface, &index);
+	if (!ctx)
 		return VA_STATUS_SUCCESS;
 
-	uint64_t t0 = v4l2r_now_ns();
-	status = v4l2r_sync_capture(surface->ctx, surface->capture_index);
-	v4l2r_trace("export sync (surface 0x%08x buf #%d): %.2f ms\n",
-		    surface->id, surface->capture_index,
-		    (v4l2r_now_ns() - t0) / 1e6);
+	if (index >= 0) {
+		uint64_t t0 = v4l2r_now_ns();
 
-	if (status == VA_STATUS_SUCCESS)
-		v4l2r_surface_settle(surface->ctx->drv, surface, false);
+		status = v4l2r_sync_capture(ctx, index);
+		v4l2r_trace("export sync (surface 0x%08x buf #%d): %.2f ms\n",
+			    surface->id, index, (v4l2r_now_ns() - t0) / 1e6);
+	}
+	v4l2r_context_put(ctx);
+
+	if (index >= 0 && status == VA_STATUS_SUCCESS)
+		v4l2r_surface_settle(drv, surface, false);
 
 	return status;
 }
@@ -505,17 +515,24 @@ static int surface_allocate(struct v4l2r_driver *drv,
 			    struct v4l2r_surface *surface)
 {
 	struct v4l2r_decoder *dec;
+	struct v4l2r_context *ctx;
 	uint32_t pixfmt;
+	int index;
 
-	if (surface->ctx && surface->capture_index >= 0) {
-		struct v4l2r_context *ctx = surface->ctx;
+	ctx = v4l2r_surface_context_get(drv, surface, &index);
+	if (ctx && index >= 0) {
 		struct v4l2_format *cap = &ctx->capture_format;
+		int ret;
 
-		dec = (struct v4l2r_decoder *)surface->ctx->decoder;
-		if (surface_alloc(dec, surface, &ctx->output_format, cap,
-				  cap->fmt.pix_mp.pixelformat))
+		dec = (struct v4l2r_decoder *)ctx->decoder;
+		ret = surface_alloc(dec, surface, &ctx->output_format, cap,
+				    cap->fmt.pix_mp.pixelformat);
+		v4l2r_context_put(ctx);
+		if (ret)
 			return 1;
 	} else {
+		if (ctx)
+			v4l2r_context_put(ctx);
 		if (surface->va.fourcc == VA_FOURCC_P010)
 			pixfmt = V4L2_PIX_FMT_P010;
 		else
@@ -895,7 +912,7 @@ VAStatus v4l2r_ExportSurfaceHandle(VADriverContextP va_ctx, VASurfaceID surface_
 	 * conversion) to finish so a consumer that does not vaSyncSurface()
 	 * itself (e.g. --vo=dmabuf-wayland) cannot read a partially decoded
 	 * frame. No-op for unbound or already-idle surfaces. */
-	v4l2r_surface_ready(surface);
+	v4l2r_surface_ready(drv, surface);
 
 	status = v4l2r_surface_prepare(drv, surface, false);
 	if (status != VA_STATUS_SUCCESS)

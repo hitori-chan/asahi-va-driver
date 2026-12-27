@@ -167,7 +167,7 @@ VAStatus v4l2r_DeriveImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 		return VA_STATUS_ERROR_INVALID_SURFACE;
 
 	/* Wait out any held-back decode and pending conversion first. */
-	status = v4l2r_surface_ready(surface);
+	status = v4l2r_surface_ready(drv, surface);
 	if (status != VA_STATUS_SUCCESS)
 		return status;
 
@@ -301,7 +301,7 @@ VAStatus v4l2r_GetImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 
 	/* Wait out any held-back decode and pending conversion first. */
-	status = v4l2r_surface_ready(surface);
+	status = v4l2r_surface_ready(drv, surface);
 	if (status != VA_STATUS_SUCCESS)
 		return status;
 
@@ -398,7 +398,7 @@ VAStatus v4l2r_PutImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 
 	/* A held-back decode into this surface (or a conversion still in
 	 * flight) would overwrite the upload; wait them out. */
-	status = v4l2r_surface_ready(surface);
+	status = v4l2r_surface_ready(drv, surface);
 	if (status != VA_STATUS_SUCCESS)
 		return status;
 
