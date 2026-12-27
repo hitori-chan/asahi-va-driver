@@ -214,6 +214,18 @@ static int dequeue_buffer(struct v4l2r_context *ctx, enum v4l2_buf_type type)
 			  capture_surface_id(ctx, buffer.index),
 			  (unsigned long long)ctx->completed,
 			  __builtin_popcountll(ctx->queued_capture));
+		/*
+		 * A frame in error is ready like any other. Told of it by
+		 * vaSyncSurface(), no client drops the frame: mpv and Firefox
+		 * log it and show the surface all the same, Chromium asks after
+		 * no decode, and FFmpeg's copy (hwdownload, mpv's vaapi-copy)
+		 * fails, on which mpv leaves hardware decoding for the rest of
+		 * the file and ffmpeg ends, where the stream mends by itself at
+		 * its next key frame.
+		 */
+		if (buffer.flags & V4L2_BUF_FLAG_ERROR)
+			v4l2r_trace("CAPTURE #%u: the frame is in error\n",
+				    buffer.index);
 		if (buffer.index < ctx->nb_captures &&
 		    ctx->captures[buffer.index].surface)
 			ctx->captures[buffer.index].surface->status =
