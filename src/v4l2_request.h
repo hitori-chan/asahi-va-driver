@@ -380,7 +380,8 @@ struct v4l2r_context {
 	unsigned int users;
 	pthread_cond_t unused;
 
-	/* A picture failed before the kernel had it (v4l2r_decode()). */
+	/* A picture failed before the kernel had it, and none was decoded since
+	 * (v4l2r_picture_lost()). */
 	bool picture_lost;
 	/* The kernel does not set the size of the running session. */
 	bool size_kept;
@@ -533,6 +534,10 @@ int v4l2r_output_buffer_grow(struct v4l2r_context *ctx,
 VAStatus v4l2r_decode(struct v4l2r_context *ctx,
 		      struct v4l2_ext_control *controls, unsigned int count,
 		      bool first_slice, bool last_slice);
+
+/* A picture into the surface (or NULL) failed before the kernel had it. */
+void v4l2r_picture_lost(struct v4l2r_context *ctx,
+			struct v4l2r_surface *surface);
 
 /* Block until the CAPTURE buffer of the surface has been dequeued. */
 VAStatus v4l2r_sync_capture(struct v4l2r_context *ctx, int capture_index);

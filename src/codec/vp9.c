@@ -798,20 +798,25 @@ static VAStatus vp9_end_picture(struct v4l2r_context *ctx)
 	struct vp9_context *codec = ctx->codec_priv;
 	struct v4l2_ext_control controls[2];
 	unsigned int count = 0;
-	VAStatus status;
 	bool resets;
 
 	if (!codec->have_pic)
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 
-	/* The kernel's rule after a frame it refused, for one that failed here
-	 * (v4l2r_decode()): none before one that resets all the contexts. */
+	/*
+	 * After a picture that failed here (v4l2r_picture_lost()) none before one
+	 * that resets all the probability contexts. The client had the lost one's
+	 * error; these are ready undecoded, as those the kernel refuses are
+	 * (dequeue_buffer()).
+	 */
 	resets = codec->frame.flags & (V4L2_VP9_FRAME_FLAG_KEY_FRAME |
 				       V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT) ||
 		 (codec->frame.flags & V4L2_VP9_FRAME_FLAG_INTRA_ONLY &&
 		  codec->frame.reset_frame_context == V4L2_VP9_RESET_FRAME_CTX_ALL);
-	if (ctx->picture_lost && !resets)
-		return VA_STATUS_ERROR_DECODING_ERROR;
+	if (ctx->picture_lost && !resets) {
+		v4l2r_picture_lost(ctx, ctx->pic.target);
+		return VA_STATUS_SUCCESS;
+	}
 
 	controls[count++] = (struct v4l2_ext_control) {
 		.id = V4L2_CID_STATELESS_VP9_FRAME,
@@ -827,10 +832,7 @@ static VAStatus vp9_end_picture(struct v4l2r_context *ctx)
 		};
 	}
 
-	status = v4l2r_decode(ctx, controls, count, true, true);
-	if (status == VA_STATUS_SUCCESS)
-		ctx->picture_lost = false;
-	return status;
+	return v4l2r_decode(ctx, controls, count, true, true);
 }
 
 static const VAProfile vp9_profiles[] = {

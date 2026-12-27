@@ -1437,6 +1437,20 @@ VAStatus v4l2r_DestroyContext(VADriverContextP va_ctx, VAContextID context_id)
 
 /* --- picture level entrypoints --- */
 
+/* A VP9 or AV1 picture ends at the call that failed: a client goes on to
+ * vaEndPicture() (FFmpeg), and the half of it is not submitted. */
+static void picture_fail(struct v4l2r_context *ctx,
+			 struct v4l2r_surface *surface)
+{
+	if (!ctx->codec || !ctx->codec->session_outlives_context)
+		return;
+
+	v4l2r_picture_lost(ctx, surface);
+	ctx->in_picture = false;
+	ctx->pic.output = NULL;
+	ctx->pic.target = NULL;
+}
+
 VAStatus v4l2r_BeginPicture(VADriverContextP va_ctx, VAContextID context_id,
 			    VASurfaceID render_target)
 {
@@ -1450,14 +1464,19 @@ VAStatus v4l2r_BeginPicture(VADriverContextP va_ctx, VAContextID context_id,
 
 	if (!ctx)
 		return VA_STATUS_ERROR_INVALID_CONTEXT;
-	if (!surface)
-		return VA_STATUS_ERROR_INVALID_SURFACE;
-	if (surface->ctx != ctx)
+	if (surface && surface->ctx != ctx)
 		v4l2r_surface_unpark(drv, surface);
-	if (surface->ctx && surface->ctx != ctx)
-		return VA_STATUS_ERROR_SURFACE_BUSY;
 
 	pthread_mutex_lock(&ctx->picture_mutex);
+
+	if (!surface) {
+		status = VA_STATUS_ERROR_INVALID_SURFACE;
+		goto done;
+	}
+	if (surface->ctx && surface->ctx != ctx) {
+		status = VA_STATUS_ERROR_SURFACE_BUSY;
+		goto done;
+	}
 
 	if (ctx->vpp) {
 		status = vpp_ctx_begin_picture(ctx, surface);
@@ -1474,6 +1493,8 @@ VAStatus v4l2r_BeginPicture(VADriverContextP va_ctx, VAContextID context_id,
 		status = ctx->codec->begin_picture(ctx);
 
 done:
+	if (status != VA_STATUS_SUCCESS)
+		picture_fail(ctx, surface);
 	pthread_mutex_unlock(&ctx->picture_mutex);
 	return status;
 }
@@ -1510,6 +1531,8 @@ VAStatus v4l2r_RenderPicture(VADriverContextP va_ctx, VAContextID context_id,
 		if (status != VA_STATUS_SUCCESS)
 			break;
 	}
+	if (status != VA_STATUS_SUCCESS)
+		picture_fail(ctx, ctx->pic.target);
 
 done:
 	pthread_mutex_unlock(&ctx->picture_mutex);
@@ -1535,6 +1558,8 @@ VAStatus v4l2r_EndPicture(VADriverContextP va_ctx, VAContextID context_id)
 
 	status = ctx->vpp ? vpp_ctx_end_picture(ctx) :
 		 ctx->codec->end_picture(ctx);
+	if (status != VA_STATUS_SUCCESS)
+		picture_fail(ctx, ctx->pic.target);
 
 	ctx->in_picture = false;
 	ctx->pic.output = NULL;

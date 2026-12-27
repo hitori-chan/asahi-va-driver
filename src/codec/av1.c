@@ -1207,13 +1207,10 @@ static VAStatus av1_render_buffer(struct v4l2r_context *ctx,
 		codec->va_pic = *(const VADecPictureParameterBufferAV1 *)buf->data;
 		codec->have_pic = true;
 		/* The previous frame was held back so its refresh_frame_flags
-		 * could be recovered from this frame's DPB; submit it now. */
-		if (codec->pend_valid) {
-			VAStatus status =
-				av1_submit_pending(ctx, av1_pending_refresh(codec));
-			if (status != VA_STATUS_SUCCESS)
-				return status;
-		}
+		 * could be recovered from this frame's DPB; submit it now. Its
+		 * failure is not this frame's (v4l2r_picture_lost()). */
+		if (codec->pend_valid)
+			av1_submit_pending(ctx, av1_pending_refresh(codec));
 		av1_fill_sequence(codec);
 		av1_fill_frame(ctx);
 		if (codec->has_film_grain)
@@ -1241,11 +1238,8 @@ static VAStatus av1_end_picture(struct v4l2r_context *ctx)
 	/* Normally the previous frame was submitted when this frame's picture
 	 * parameters arrived; if one is somehow still held, flush it first so
 	 * frames reach the decoder in order. */
-	if (codec->pend_valid) {
-		VAStatus status = av1_submit_pending(ctx, codec->pend_fallback);
-		if (status != VA_STATUS_SUCCESS)
-			return status;
-	}
+	if (codec->pend_valid)
+		av1_submit_pending(ctx, codec->pend_fallback);
 
 	/* Copy this frame's assembled state into the held slot instead of
 	 * submitting it: refresh_frame_flags is only known once the next
