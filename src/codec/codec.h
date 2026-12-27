@@ -38,7 +38,7 @@ struct v4l2r_codec {
 
 	/*
 	 * A stream may change its size at an inter frame, which predicts from
-	 * references of the old size (VP9). A client makes a new context for
+	 * references of the old size (VP9, AV1). A client makes a new context for
 	 * the new size, so a destroyed context's session is kept for the next
 	 * one (context.c, "A session kept across contexts").
 	 */

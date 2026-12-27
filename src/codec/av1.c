@@ -1310,6 +1310,7 @@ const struct v4l2r_codec v4l2r_codec_av1 = {
 	.render_buffer = av1_render_buffer,
 	.end_picture = av1_end_picture,
 	.flush = av1_flush,
+	.session_outlives_context = true,
 };
 
 #endif /* HAVE_V4L2_CTRL_AV1 */

@@ -254,6 +254,9 @@ struct v4l2r_capture_buffer {
 	 * ctx->completed reaches this value, i.e. until every frame that
 	 * references its current contents has finished decoding. */
 	uint64_t last_ref_seq;
+	/* Bytes it was created with, 0 for a buffer that is not there. The
+	 * kernel takes no smaller memory for it, whatever the format is now. */
+	size_t size;
 };
 
 struct v4l2r_output_buffer {

@@ -309,15 +309,6 @@ static void capture_buffer_cleanup(struct v4l2r_capture_buffer *capture)
 	}
 }
 
-static int find_cap(struct v4l2r_context *ctx)
-{
-	for (unsigned int i = 0; i < ctx->nb_captures; i++)
-		if (!ctx->captures[i].surface)
-			return i;
-
-	return -1;
-}
-
 /* Per-CAPTURE-buffer size implied by the negotiated format, in bytes. */
 static size_t capture_format_bytes(const struct v4l2_format *fmt)
 {
@@ -377,6 +368,7 @@ static int capture_buffer_new(struct v4l2r_context *ctx)
 
 	capture = &ctx->captures[buffer.index];
 	memset(capture, 0, sizeof(*capture));
+	capture->size = bufsize;
 
 	if (buffer.index >= ctx->nb_captures)
 		ctx->nb_captures = buffer.index + 1;
@@ -415,6 +407,46 @@ static void capture_wait_readers(struct v4l2r_capture_buffer *capture)
 	}
 }
 
+/* Wait until nothing decodes into a CAPTURE buffer, predicts from it or
+ * reads it. */
+static void capture_wait_idle(struct v4l2r_context *ctx, int index)
+{
+	v4l2r_sync_capture(ctx, index);
+	v4l2r_wait_completed(ctx, ctx->captures[index].last_ref_seq);
+	/* an orphan's memory went with its surface */
+	if (ctx->captures[index].surface)
+		capture_wait_readers(&ctx->captures[index]);
+}
+
+/*
+ * A buffer orphaned by a destroyed surface, or -1. One made for a larger size
+ * than the format is now (context_resize()) could not be queued with a new
+ * surface's memory: it is removed.
+ */
+static int find_cap(struct v4l2r_context *ctx)
+{
+	size_t size = capture_format_bytes(&ctx->capture_format);
+
+	for (unsigned int i = 0; i < ctx->nb_captures; i++) {
+		struct v4l2_remove_buffers remove = {
+			.index = i,
+			.count = 1,
+			.type = ctx->capture_format.type,
+		};
+
+		if (ctx->captures[i].surface || !ctx->captures[i].size)
+			continue;
+		if (ctx->captures[i].size <= size)
+			return i;
+
+		capture_wait_idle(ctx, i);
+		if (ioctl(ctx->video_fd, VIDIOC_REMOVE_BUFS, &remove) == 0)
+			ctx->captures[i].size = 0;
+	}
+
+	return -1;
+}
+
 /*
  * Ensure the surface has a CAPTURE buffer and that the buffer is safe to
  * decode into now. A surface keeps the same buffer for its whole lifetime -
@@ -433,9 +465,19 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 			       struct v4l2r_surface *surface)
 {
 	int index = surface->capture_index;
+	bool bound;
 
 	/* Refresh the completion counter with anything already finished. */
 	v4l2r_reap_capture(ctx);
+
+	/* Bound at a larger size, its buffer takes no smaller memory. */
+	if (index >= 0 && ctx->captures[index].size >
+				  capture_format_bytes(&ctx->capture_format)) {
+		capture_wait_idle(ctx, index);
+		ctx->captures[index].surface = NULL;
+		surface->capture_index = index = -1;
+	}
+	bound = index >= 0;
 
 	if (index < 0) {
 		/* First decode into this surface: recycle a buffer orphaned by
@@ -494,6 +536,13 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 	capture_wait_readers(&ctx->captures[index]);
 	uint64_t t3 = v4l2r_now_ns();
 
+	/* The session may have changed its size since the last decode here
+	 * (context_resize()). */
+	if (bound &&
+	    (v4l2r_surface_fit(ctx->drv, surface, &ctx->capture_format) ||
+	     v4l2r_surface_prepare(ctx->drv, surface, false)))
+		return -1;
+
 	v4l2r_trace("bind wait (surface 0x%08x buf #%d): sync %.2f refwait %.2f "
 		    "readers %.2f ms\n", surface->id, index,
 		    (t1 - t0) / 1e6, (t2 - t1) / 1e6, (t3 - t2) / 1e6);
@@ -504,8 +553,8 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 /* --- a session kept across contexts --- */
 
 /*
- * A VP9 stream may change its size at an inter frame, which then predicts
- * from references of the old size, scaled. FFmpeg makes a new context at
+ * A VP9 or AV1 stream may change its size at an inter frame, which then
+ * predicts from references of the old size, scaled. FFmpeg makes a new context at
  * each change of size (ff_get_format(): vaDestroyContext(), then
  * vaCreateContext() at the new size) and names the old context's surfaces
  * as the references, as VA-API allows: a surface outlives its context. The
@@ -515,11 +564,12 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
  * contexts, the segment map, the last frame's size). So the session of a
  * destroyed context whose codec allows it is parked, its pictures still bound
  * to its CAPTURE buffers, and the next decode context of the same profile
- * whose size fits the session's takes it over: its references are found, and
- * its pictures go into the session's layout (the decoder takes a frame
- * smaller than its formats). A context for a larger size cannot: a streaming
- * instance keeps its formats. It starts a session of its own, and the parked
- * one is closed; an inter frame there has lost its references.
+ * takes it over: its references are found. The formats are set to the new
+ * size under the old buffers, which keep the layout they were written with
+ * (context_resize()). A kernel that refuses that on a streaming instance
+ * still takes a smaller frame, in the session's layout; a context for a
+ * larger size starts a session of its own there, the parked one is closed,
+ * and an inter frame has lost its references.
  *
  * A parked session is closed when a decode context takes another one, when
  * its last picture's surface is destroyed, and at vaTerminate().
@@ -626,6 +676,46 @@ static bool ix_grid_fits(const struct v4l2r_context *ctx, int width,
 }
 
 /*
+ * Set the session's formats to a new size with its buffers kept, no frame
+ * being queued. False when it has them no longer, and must be closed; a
+ * kernel that keeps a streaming instance's formats leaves it as it was.
+ */
+static bool context_resize(struct v4l2r_context *ctx, unsigned int width,
+			   unsigned int height)
+{
+	unsigned int old_width = ctx->picture_width;
+	unsigned int old_height = ctx->picture_height;
+	int ret;
+
+	if (width == old_width && height == old_height)
+		return true;
+
+	v4l2r_wait_completed(ctx, ctx->submitted);
+
+	ctx->picture_width = width;
+	ctx->picture_height = height;
+	/* the size of the buffers there are */
+	ret = set_format(ctx, ctx->output_format.type, ctx->codec->pixelformat,
+			 ctx->output_format.fmt.pix_mp.plane_fmt[0].sizeimage);
+	if (ret == -EBUSY) {
+		ctx->picture_width = old_width;
+		ctx->picture_height = old_height;
+		return true;
+	}
+
+	if (ret < 0 ||
+	    set_format(ctx, ctx->capture_format.type,
+		       ctx->capture_format.fmt.pix_mp.pixelformat, 0) < 0 ||
+	    ioctl(ctx->video_fd, VIDIOC_G_FMT, &ctx->output_format) < 0 ||
+	    ioctl(ctx->video_fd, VIDIOC_G_FMT, &ctx->capture_format) < 0)
+		return false;
+
+	v4l2r_log("the %ux%u %s session goes on at %ux%u\n", old_width,
+		  old_height, ctx->codec->name, width, height);
+	return true;
+}
+
+/*
  * The parked session, taken out of the parking, when a context of this
  * config and size can go on in it; otherwise NULL, the parked session closed.
  */
@@ -645,6 +735,7 @@ static struct v4l2r_context *context_unpark(struct v4l2r_driver *drv,
 
 	if (ctx->profile != config->profile || ctx->codec != config->codec ||
 	    width <= 0 || height <= 0 ||
+	    !context_resize(ctx, width, height) ||
 	    (unsigned int)width > ctx->picture_width ||
 	    (unsigned int)height > ctx->picture_height ||
 	    !ix_grid_fits(ctx, width, height)) {
