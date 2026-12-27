@@ -332,8 +332,12 @@ static int capture_buffer_new(struct v4l2r_context *ctx)
 	struct v4l2_buffer buffer = {0};
 	struct v4l2r_capture_buffer *capture;
 	size_t bufsize = capture_format_bytes(&ctx->capture_format);
+	unsigned int room = 0;
 
-	if (ctx->nb_captures >= V4L2R_MAX_CAPTURE_BUFFERS) {
+	/* an index whose buffer was removed is handed out again */
+	while (room < ctx->nb_captures && ctx->captures[room].size)
+		room++;
+	if (room >= V4L2R_MAX_CAPTURE_BUFFERS) {
 		v4l2r_log("CAPTURE buffer limit reached (%u buffers, ~%llu MiB); "
 			  "refusing to allocate more\n", ctx->nb_captures,
 			  (unsigned long long)((uint64_t)ctx->nb_captures *
@@ -421,11 +425,13 @@ static void capture_wait_idle(struct v4l2r_context *ctx, int index)
 /*
  * A buffer orphaned by a destroyed surface, or -1. One made for a larger size
  * than the format is now (context_resize()) could not be queued with a new
- * surface's memory: it is removed.
+ * surface's memory: it is removed. One that a frame not submitted yet names
+ * as a reference is not free: that frame would find the new picture there.
  */
 static int find_cap(struct v4l2r_context *ctx)
 {
 	size_t size = capture_format_bytes(&ctx->capture_format);
+	uint64_t named = ctx->pic.ref_mask | ctx->held_refs;
 
 	for (unsigned int i = 0; i < ctx->nb_captures; i++) {
 		struct v4l2_remove_buffers remove = {
@@ -434,7 +440,8 @@ static int find_cap(struct v4l2r_context *ctx)
 			.type = ctx->capture_format.type,
 		};
 
-		if (ctx->captures[i].surface || !ctx->captures[i].size)
+		if (ctx->captures[i].surface || !ctx->captures[i].size ||
+		    (named & (UINT64_C(1) << i)))
 			continue;
 		if (ctx->captures[i].size <= size)
 			return i;
@@ -445,6 +452,38 @@ static int find_cap(struct v4l2r_context *ctx)
 	}
 
 	return -1;
+}
+
+static bool context_resize(struct v4l2r_context *ctx, unsigned int width,
+			   unsigned int height);
+
+/*
+ * A surface whose memory the client holds (exported, or an image derived from
+ * it) keeps its layout. Made for another size than the session has now, it is
+ * decoded into at its own: the decoder takes a frame smaller than its formats.
+ * A client with one pool at its largest size does this; FFmpeg makes a new
+ * pool at each size, and Chromium destroys its own. Not in Interchange, whose
+ * layout is the picture's (ix_grid_fits()).
+ */
+static bool capture_follow_held(struct v4l2r_context *ctx,
+				const struct v4l2r_surface *surface)
+{
+	const struct v4l2_pix_format_mplane *pix = &ctx->capture_format.fmt.pix_mp;
+	bool held;
+
+	pthread_mutex_lock(&ctx->drv->mutex);
+	held = surface->exported || surface->derived;
+	pthread_mutex_unlock(&ctx->drv->mutex);
+
+	if (!held || !ctx->streaming || !surface->nb_planes ||
+	    surface->pixelformat != pix->pixelformat ||
+	    pix->pixelformat == V4L2_PIX_FMT_APPLE_AX12 ||
+	    (surface->width == pix->width && surface->height == pix->height) ||
+	    surface->width < ctx->context_width ||
+	    surface->height < ctx->context_height)
+		return true;
+
+	return context_resize(ctx, surface->width, surface->height);
 }
 
 /*
@@ -469,6 +508,9 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 
 	/* Refresh the completion counter with anything already finished. */
 	v4l2r_reap_capture(ctx);
+
+	if (!capture_follow_held(ctx, surface))
+		return -1;
 
 	/* Bound at a larger size, its buffer takes no smaller memory. */
 	if (index >= 0 && ctx->captures[index].size >
@@ -571,8 +613,15 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
  * larger size starts a session of its own there, the parked one is closed,
  * and an inter frame has lost its references.
  *
- * A parked session is closed when a decode context takes another one, when
- * its last picture's surface is destroyed, and at vaTerminate().
+ * Two streams may share a display (a browser's tabs), so a session goes to the
+ * thread that destroyed its context alone: a client destroys the old context
+ * and creates the new one in one go. It may be another stream's all the same,
+ * a playlist's next: v4l2r_context_check_taken_over() looks at its first
+ * picture.
+ *
+ * A parked session is closed when its thread destroys another context or
+ * creates one that cannot take it over, when its last picture's surface is
+ * destroyed, and at vaTerminate().
  */
 
 static void context_teardown(struct v4l2r_context *ctx);
@@ -603,17 +652,71 @@ static void context_close(struct v4l2r_context *ctx)
 	free(ctx);
 }
 
-void v4l2r_context_close_parked(struct v4l2r_driver *drv)
+/* Take ctx out of the parked sessions; false if it is none of them, when
+ * nothing of it is read. Driver mutex held. */
+static bool parked_remove(struct v4l2r_driver *drv,
+			  const struct v4l2r_context *ctx)
+{
+	for (struct v4l2r_context **p = &drv->parked; *p; p = &(*p)->parked_next) {
+		if (*p == ctx) {
+			*p = ctx->parked_next;
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/* The session parked by the calling thread, taken out, or NULL. */
+static struct v4l2r_context *parked_take_own(struct v4l2r_driver *drv)
 {
 	struct v4l2r_context *ctx;
 
 	pthread_mutex_lock(&drv->mutex);
-	ctx = drv->parked;
-	drv->parked = NULL;
+	for (ctx = drv->parked; ctx; ctx = ctx->parked_next)
+		if (pthread_equal(ctx->parked_by, pthread_self()))
+			break;
+	if (ctx)
+		parked_remove(drv, ctx);
 	pthread_mutex_unlock(&drv->mutex);
 
-	if (ctx)
-		context_close(ctx);
+	return ctx;
+}
+
+void v4l2r_context_close_parked(struct v4l2r_driver *drv)
+{
+	struct v4l2r_context *ctx;
+
+	do {
+		pthread_mutex_lock(&drv->mutex);
+		ctx = drv->parked;
+		if (ctx)
+			drv->parked = ctx->parked_next;
+		pthread_mutex_unlock(&drv->mutex);
+
+		if (ctx)
+			context_close(ctx);
+	} while (ctx);
+}
+
+void v4l2r_surface_unpark(struct v4l2r_surface *surface)
+{
+	struct v4l2r_context *ctx = surface->ctx;
+	struct v4l2r_context *parked;
+
+	if (!ctx || surface->capture_index < 0)
+		return;
+
+	pthread_mutex_lock(&ctx->drv->mutex);
+	for (parked = ctx->drv->parked; parked; parked = parked->parked_next)
+		if (parked == ctx)
+			break;
+	pthread_mutex_unlock(&ctx->drv->mutex);
+	if (!parked)
+		return;
+
+	v4l2r_surface_ready(surface);
+	v4l2r_context_release_capture(ctx, surface->capture_index);
 }
 
 /*
@@ -624,10 +727,12 @@ void v4l2r_context_close_parked(struct v4l2r_driver *drv)
 static void context_park(struct v4l2r_context *ctx, VAContextID context_id)
 {
 	struct v4l2r_driver *drv = ctx->drv;
+	struct v4l2r_context *before = parked_take_own(drv);
 	struct v4l2r_surface *surface;
 	unsigned int iter = 0;
 
-	v4l2r_context_close_parked(drv);
+	if (before)
+		context_close(before);
 
 	pthread_mutex_lock(&drv->mutex);
 	while ((surface = v4l2r_handles_next(&drv->surfaces, &iter, NULL))) {
@@ -635,6 +740,8 @@ static void context_park(struct v4l2r_context *ctx, VAContextID context_id)
 			surface->ctx = NULL;
 	}
 	v4l2r_handles_take(&drv->contexts, context_id);
+	ctx->parked_by = pthread_self();
+	ctx->parked_next = drv->parked;
 	drv->parked = ctx;
 	pthread_mutex_unlock(&drv->mutex);
 
@@ -662,8 +769,9 @@ static bool ix_grid_fits(const struct v4l2r_context *ctx, int width,
 
 /*
  * Set the session's formats to a new size with its buffers kept, no frame
- * being queued. False when it has them no longer, and must be closed; a
- * kernel that keeps a streaming instance's formats leaves it as it was.
+ * being queued. False when the decoder does not take the size, or the session
+ * has its formats no longer, and must be closed; a kernel that keeps a
+ * streaming instance's formats leaves it as it was.
  */
 static bool context_resize(struct v4l2r_context *ctx, unsigned int width,
 			   unsigned int height)
@@ -679,6 +787,10 @@ static bool context_resize(struct v4l2r_context *ctx, unsigned int width,
 
 	ctx->picture_width = width;
 	ctx->picture_height = height;
+	/* S_FMT would clamp it, and each frame be refused */
+	if (!try_framesize(ctx, ctx->codec->pixelformat))
+		return false;
+
 	/* the size of the buffers there are */
 	ret = set_format(ctx, ctx->output_format.type, ctx->codec->pixelformat,
 			 ctx->output_format.fmt.pix_mp.plane_fmt[0].sizeimage);
@@ -692,7 +804,9 @@ static bool context_resize(struct v4l2r_context *ctx, unsigned int width,
 	    set_format(ctx, ctx->capture_format.type,
 		       ctx->capture_format.fmt.pix_mp.pixelformat, 0) < 0 ||
 	    ioctl(ctx->video_fd, VIDIOC_G_FMT, &ctx->output_format) < 0 ||
-	    ioctl(ctx->video_fd, VIDIOC_G_FMT, &ctx->capture_format) < 0)
+	    ioctl(ctx->video_fd, VIDIOC_G_FMT, &ctx->capture_format) < 0 ||
+	    ctx->output_format.fmt.pix_mp.width < width ||
+	    ctx->output_format.fmt.pix_mp.height < height)
 		return false;
 
 	v4l2r_log("the %ux%u %s session goes on at %ux%u\n", old_width,
@@ -701,19 +815,84 @@ static bool context_resize(struct v4l2r_context *ctx, unsigned int width,
 }
 
 /*
- * The parked session, taken out of the parking, when a context of this
- * config and size can go on in it; otherwise NULL, the parked session closed.
+ * The CAPTURE side back to where v4l2r_context_bind_surface() sets it up, for
+ * a stream that needs another format. The pictures there are let go: their
+ * memory is their surfaces' own.
+ */
+static void context_restart_capture(struct v4l2r_context *ctx)
+{
+	struct v4l2_requestbuffers none = {
+		.type = ctx->capture_format.type,
+		.memory = V4L2_MEMORY_DMABUF,
+	};
+	enum v4l2_buf_type type;
+
+	v4l2r_log("the session's %.4s pictures are not this stream's: starting "
+		  "again\n",
+		  (const char *)&(uint32_t){ctx->capture_format.fmt.pix_mp.pixelformat});
+
+	pthread_mutex_lock(&ctx->mutex);
+	type = ctx->output_format.type;
+	ioctl(ctx->video_fd, VIDIOC_STREAMOFF, &type);
+	type = ctx->capture_format.type;
+	ioctl(ctx->video_fd, VIDIOC_STREAMOFF, &type);
+	if (ioctl(ctx->video_fd, VIDIOC_REQBUFS, &none) < 0)
+		v4l2r_log("failed to free the CAPTURE buffers: %s\n",
+			  strerror(errno));
+	ctx->queued_output = 0;
+	ctx->queued_capture = 0;
+	ctx->completed = ctx->submitted;
+	pthread_mutex_unlock(&ctx->mutex);
+
+	pthread_mutex_lock(&ctx->drv->mutex);
+	for (unsigned int i = 0; i < ctx->nb_captures; i++)
+		capture_buffer_cleanup(&ctx->captures[i]);
+	pthread_mutex_unlock(&ctx->drv->mutex);
+	memset(ctx->captures, 0, sizeof(ctx->captures));
+	ctx->nb_captures = 0;
+	ctx->pic.ref_mask = 0;
+	ctx->streaming = false;
+	ctx->capture_chosen = false;
+}
+
+/*
+ * A stream's first picture says what its profile does not: AV1's has 8 and 10
+ * bits, monochrome and film grain. Where its CAPTURE format would not be the
+ * session's, this is another stream, whose first frame needs none of the
+ * pictures there. The kernel says so of the depth: it refuses the sequence's
+ * control over buffers of another.
+ */
+void v4l2r_context_check_taken_over(struct v4l2r_context *ctx,
+				    struct v4l2_ext_control *controls,
+				    unsigned int count)
+{
+	bool interchange = ctx->capture_format.fmt.pix_mp.pixelformat ==
+			   V4L2_PIX_FMT_APPLE_AX12;
+
+	if (!ctx->taken_over)
+		return;
+	ctx->taken_over = false;
+
+	/* a control set without a request would reach a running frame */
+	v4l2r_wait_completed(ctx, ctx->submitted);
+
+	if (ctx->pic.target->va.interchange)
+		ctx->interchange = true;
+	if ((interchange && (ctx->linear_only || !ctx->interchange)) ||
+	    v4l2r_set_controls(ctx, -1, controls, count) == -EBUSY)
+		context_restart_capture(ctx);
+}
+
+/*
+ * The calling thread's parked session, taken out of the parking, when a
+ * context of this config and size can go on in it; otherwise NULL, the
+ * session closed.
  */
 static struct v4l2r_context *context_unpark(struct v4l2r_driver *drv,
 					    const struct v4l2r_config *config,
 					    int width, int height)
 {
-	struct v4l2r_context *ctx;
-
-	pthread_mutex_lock(&drv->mutex);
-	ctx = drv->parked;
-	drv->parked = NULL;
-	pthread_mutex_unlock(&drv->mutex);
+	struct v4l2r_context *ctx = parked_take_own(drv);
 
 	if (!ctx)
 		return NULL;
@@ -728,6 +907,11 @@ static struct v4l2r_context *context_unpark(struct v4l2r_driver *drv,
 		return NULL;
 	}
 
+	ctx->context_width = width;
+	ctx->context_height = height;
+	ctx->interchange = false;
+	ctx->linear_only = false;
+	ctx->taken_over = true;
 	return ctx;
 }
 
@@ -756,9 +940,7 @@ void v4l2r_context_release_capture(struct v4l2r_context *ctx, int index)
 	 */
 	pthread_mutex_lock(&drv->mutex);
 	capture_buffer_cleanup(&ctx->captures[index]);
-	unused = drv->parked == ctx && !context_has_pictures(ctx);
-	if (unused)
-		drv->parked = NULL;
+	unused = !context_has_pictures(ctx) && parked_remove(drv, ctx);
 	pthread_mutex_unlock(&drv->mutex);
 
 	if (unused)
@@ -870,8 +1052,8 @@ VAStatus v4l2r_CreateContext(VADriverContextP va_ctx, VAConfigID config_id,
 	if (!config)
 		return VA_STATUS_ERROR_INVALID_CONFIG;
 
-	/* A decode context goes on in the parked session if it fits, and
-	 * closes it if not. */
+	/* A decode context goes on in the session its thread parked if it
+	 * fits, and closes it if not. */
 	ctx = config->codec ? context_unpark(drv, config, picture_width,
 					     picture_height) : NULL;
 	if (ctx) {
@@ -905,6 +1087,8 @@ VAStatus v4l2r_CreateContext(VADriverContextP va_ctx, VAConfigID config_id,
 	ctx->codec = config->codec;
 	ctx->picture_width = picture_width;
 	ctx->picture_height = picture_height;
+	ctx->context_width = picture_width;
+	ctx->context_height = picture_height;
 	ctx->bit_depth = v4l2r_profile_bit_depth(config->profile);
 	ctx->video_fd = -1;
 	ctx->media_fd = -1;
@@ -1199,6 +1383,8 @@ VAStatus v4l2r_BeginPicture(VADriverContextP va_ctx, VAContextID context_id,
 		return VA_STATUS_ERROR_INVALID_CONTEXT;
 	if (!surface)
 		return VA_STATUS_ERROR_INVALID_SURFACE;
+	if (surface->ctx != ctx)
+		v4l2r_surface_unpark(surface);
 	if (surface->ctx && surface->ctx != ctx)
 		return VA_STATUS_ERROR_SURFACE_BUSY;
 

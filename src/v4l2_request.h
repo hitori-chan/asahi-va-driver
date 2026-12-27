@@ -317,8 +317,12 @@ struct v4l2r_context {
 	int media_fd;
 	bool requestless;	/* decoder->requestless, see queue_decode() */
 
+	/* The size its formats were set for, and the context's own: smaller
+	 * where the session goes on at a larger one. */
 	unsigned int picture_width;
 	unsigned int picture_height;
+	unsigned int context_width;
+	unsigned int context_height;
 	unsigned int bit_depth;		/* hint from the VA profile */
 	/* The client's surfaces take Interchange (v4l2r_interchange_forced(),
 	 * the surfaces' modifiers), unless a codec needs a linear picture
@@ -354,6 +358,9 @@ struct v4l2r_context {
 
 	struct v4l2r_picture pic;
 	bool in_picture;
+	/* pic.ref_mask of a frame the codec holds back: not submitted yet, it
+	 * still names these buffers, whatever became of their surfaces. */
+	uint64_t held_refs;
 	/* Serialises the picture entrypoints with codec->flush(). A sync or
 	 * read of a held surface flushes it from the caller's thread (FFmpeg
 	 * downloads frames on its filter thread while its decoder thread
@@ -367,6 +374,13 @@ struct v4l2r_context {
 
 	/* A frame's reference was no picture of this session (logged once). */
 	bool ref_missing;
+
+	/* Taken over from a destroyed context, no picture decoded since. */
+	bool taken_over;
+	/* While parked: the thread that destroyed the context, and the next
+	 * of the driver's list (driver mutex). */
+	pthread_t parked_by;
+	struct v4l2r_context *parked_next;
 };
 
 /* Submit any decode a codec is holding back for this surface (no-op unless
@@ -381,8 +395,9 @@ struct v4l2r_driver {
 	struct v4l2r_handles images;
 	pthread_mutex_t mutex;
 
-	/* A destroyed context's decode session, kept for the next context
-	 * (context.c, "A session kept across contexts"); driver mutex. */
+	/* Destroyed contexts' decode sessions, kept for the next context of
+	 * the same thread (context.c, "A session kept across contexts");
+	 * driver mutex. */
 	struct v4l2r_context *parked;
 
 	struct v4l2r_decoder decoders[V4L2R_MAX_DECODERS];
@@ -520,8 +535,17 @@ VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
 
 /* Return a destroyed surface's CAPTURE buffer to the orphan free list. */
 void v4l2r_context_release_capture(struct v4l2r_context *ctx, int index);
-/* Close the parked decode session, if any (driver mutex not held). */
+/* Close the parked decode sessions (driver mutex not held). */
 void v4l2r_context_close_parked(struct v4l2r_driver *drv);
+
+/* The first picture of a session taken over, its controls known: start the
+ * CAPTURE side again if they do not go with its format. */
+void v4l2r_context_check_taken_over(struct v4l2r_context *ctx,
+				    struct v4l2_ext_control *controls,
+				    unsigned int count);
+
+/* Let a surface of a parked session go, for a context that decodes into it. */
+void v4l2r_surface_unpark(struct v4l2r_surface *surface);
 
 /* --- surface helpers (surface.c) --- */
 

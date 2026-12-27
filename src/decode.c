@@ -590,6 +590,8 @@ VAStatus v4l2r_decode(struct v4l2r_context *ctx,
 {
 	VAStatus status;
 
+	v4l2r_context_check_taken_over(ctx, controls, count);
+
 	/* First submission of the context configures the CAPTURE side using
 	 * the codec controls that are now known (e.g. SPS bit depth). Set
 	 * them without a request first so the driver can base its CAPTURE

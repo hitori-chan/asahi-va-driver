@@ -624,8 +624,10 @@ static void av1_grain_prepare(struct v4l2r_context *ctx)
 
 	codec->cur_grain = false;
 
-	/* The CPU writes the grain into a linear picture: no Interchange. */
-	if (pic->seq_info_fields.fields.film_grain_params_present)
+	/* The CPU writes the grain into a linear picture, and the kernel a
+	 * monochrome one's chroma: no Interchange. */
+	if (pic->seq_info_fields.fields.film_grain_params_present ||
+	    pic->seq_info_fields.fields.mono_chrome)
 		ctx->linear_only = true;
 
 	if (!pic->seq_info_fields.fields.film_grain_params_present ||
@@ -1166,6 +1168,7 @@ static VAStatus av1_submit_pending(struct v4l2r_context *ctx, uint8_t refresh)
 	ctx->pic = codec->pend_pic;
 	status = v4l2r_decode(ctx, controls, count, true, true);
 	ctx->pic = saved;
+	ctx->held_refs = 0;
 
 	if (codec->pend_grain) {
 		codec->pend_grain = false;
@@ -1260,6 +1263,7 @@ static VAStatus av1_end_picture(struct v4l2r_context *ctx)
 	codec->pend_film_grain = codec->film_grain;
 	codec->pend_has_film_grain = codec->has_film_grain;
 	codec->pend_pic = ctx->pic;
+	ctx->held_refs = ctx->pic.ref_mask;
 	codec->pend_current = codec->va_pic.current_frame;
 	codec->pend_fallback = av1_fallback_refresh(codec);
 	codec->pend_valid = true;
@@ -1270,6 +1274,8 @@ static VAStatus av1_end_picture(struct v4l2r_context *ctx)
 	if (codec->cur_grain && ctx->pic.target) {
 		struct v4l2r_surface *dst = codec->cur_job.dst;
 
+		if (dst->ctx != ctx)
+			v4l2r_surface_unpark(dst);
 		if (dst->ctx && dst->ctx != ctx) {
 			v4l2r_log("av1: display picture 0x%x belongs to another "
 				  "context\n", dst->id);
