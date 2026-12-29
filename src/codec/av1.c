@@ -820,15 +820,17 @@ static void av1_grain_run(struct v4l2r_context *ctx,
 	av1_grain_release(ctx, dst);
 	t[0] = v4l2r_now_ns();
 
-	if (!src || src->ctx != ctx || src->capture_index < 0 ||
-	    !ctx->streaming) {
+	if (!src || src->ctx != ctx ||
+	    (src->capture_index < 0 && !src->let_go) || !ctx->streaming) {
 		v4l2r_log("av1: display picture 0x%x: its frame was never "
 			  "decoded\n", dst->id);
 		dst->status = VASurfaceReady;
 		return;
 	}
 
-	v4l2r_sync_capture(ctx, src->capture_index);
+	/* a buffer is let go once its decode is done */
+	if (src->capture_index >= 0)
+		v4l2r_sync_capture(ctx, src->capture_index);
 	t[1] = v4l2r_now_ns();
 
 	/* The display picture gets a CAPTURE buffer of this context, like a

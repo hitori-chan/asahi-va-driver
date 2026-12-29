@@ -688,6 +688,10 @@ static void vp9_fill_frame(struct v4l2r_context *ctx)
 	if (hdr->color_range_full)
 		frame->flags |= V4L2_VP9_FRAME_FLAG_COLOR_RANGE_FULL_SWING;
 
+	/* a later frame may predict from any of the eight slots */
+	for (unsigned int i = 0; i < 8; i++)
+		v4l2r_surface_keep(ctx, pic->reference_frames[i]);
+
 	frame->last_frame_ts = v4l2r_surface_timestamp(ctx,
 			pic->reference_frames[pic->pic_fields.bits.last_ref_frame]);
 	frame->golden_frame_ts = v4l2r_surface_timestamp(ctx,

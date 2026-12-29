@@ -332,11 +332,15 @@ static int capture_buffer_new(struct v4l2r_context *ctx)
 	struct v4l2_buffer buffer = {0};
 	struct v4l2r_capture_buffer *capture;
 	size_t bufsize = capture_format_bytes(&ctx->capture_format);
-	unsigned int room = 0;
+	unsigned int room = 0, live = 0;
 
 	/* an index whose buffer was removed is handed out again */
 	while (room < ctx->nb_captures && ctx->captures[room].size)
 		room++;
+	for (unsigned int i = 0; i < ctx->nb_captures; i++)
+		live += ctx->captures[i].size != 0;
+	if (ctx->captures_max && live >= ctx->captures_max)
+		return -ENOBUFS;
 	if (room >= V4L2R_MAX_CAPTURE_BUFFERS) {
 		v4l2r_log("CAPTURE buffer limit reached (%u buffers, ~%llu MiB); "
 			  "refusing to allocate more\n", ctx->nb_captures,
@@ -346,6 +350,12 @@ static int capture_buffer_new(struct v4l2r_context *ctx)
 	}
 
 	if (ioctl(ctx->video_fd, VIDIOC_CREATE_BUFS, &buffers) < 0) {
+		if (errno == ENOBUFS && live) {
+			ctx->captures_max = live;
+			v4l2r_trace("the queue takes no more than %u CAPTURE "
+				    "buffers\n", live);
+			return -ENOBUFS;
+		}
 		v4l2r_log("failed to allocate CAPTURE buffer #%u (%zu bytes; "
 			  "already %u buffers ~%llu MiB allocated): %s\n",
 			  ctx->nb_captures, bufsize, ctx->nb_captures,
@@ -470,6 +480,60 @@ static void capture_unbind(struct v4l2r_context *ctx, int index)
 }
 
 /*
+ * With no CAPTURE buffer left to have: the one whose picture has been out of
+ * use longest is let go. A client may hold any number of surfaces (Firefox's
+ * pool grows past the 32 buffers that the kernel gives a queue), the decoder
+ * needs a buffer for its target and its references alone. The picture stays
+ * in its surface's own memory; the decoder only no longer finds it as a
+ * reference. So not one that the last frame, the one at hand or one held back
+ * names, nor the last one's target: a frame names all that a later one may
+ * need, the whole DPB, VP9's and AV1's eight slots, VP8's three. (MPEG-2's next
+ * frames need its two latest pictures only.)
+ */
+static bool capture_let_go(struct v4l2r_context *ctx)
+{
+	uint64_t named = ctx->pic.ref_mask | ctx->pic.kept_mask |
+			 ctx->held_refs | ctx->last_refs;
+	struct v4l2r_driver *drv = ctx->drv;
+	struct v4l2r_surface *surface;
+	uint64_t oldest = UINT64_MAX;
+	int index = -1;
+
+	/* another thread may destroy a surface: not under this mutex */
+	pthread_mutex_lock(&drv->mutex);
+	for (unsigned int i = 0; i < ctx->nb_captures; i++) {
+		const struct v4l2r_capture_buffer *capture = &ctx->captures[i];
+		uint64_t used = capture->decode_seq > capture->last_ref_seq ?
+				capture->decode_seq : capture->last_ref_seq;
+
+		if (!capture->surface || (named & (UINT64_C(1) << i)) ||
+		    used >= oldest)
+			continue;
+		oldest = used;
+		index = i;
+	}
+	pthread_mutex_unlock(&drv->mutex);
+	if (index < 0)
+		return false;
+
+	/* its decode, and the frames that read it */
+	if (v4l2r_wait_completed(ctx, oldest) != VA_STATUS_SUCCESS)
+		return false;
+
+	pthread_mutex_lock(&drv->mutex);
+	surface = ctx->captures[index].surface;
+	if (surface) {
+		v4l2r_trace("surface 0x%08x lets CAPTURE buffer #%d go\n",
+			    surface->id, index);
+		surface->capture_index = -1;
+		surface->let_go = true;
+		ctx->captures[index].surface = NULL;
+	}
+	pthread_mutex_unlock(&drv->mutex);
+	return true;
+}
+
+/*
  * The session's size follows a surface that its layout does not serve: the
  * decoder takes a frame smaller than its formats. A client with one pool at
  * its largest size has these after a stream shrank (FFmpeg makes a new pool at
@@ -520,10 +584,10 @@ static bool capture_follow_surface(struct v4l2r_context *ctx,
 
 /*
  * Ensure the surface has a CAPTURE buffer and that the buffer is safe to
- * decode into now. A surface keeps the same buffer for its whole lifetime -
- * so vaExportSurfaceHandle() is stable per VASurfaceID - and the buffer is
- * only allocated (or an orphan from a destroyed surface recycled) on the
- * surface's first decode.
+ * decode into now. The memory is the surface's own for its whole lifetime -
+ * so vaExportSurfaceHandle() is stable per VASurfaceID. It keeps its buffer
+ * too, allocated (or an orphan from a destroyed surface recycled) on its first
+ * decode, until the queue has none for another (capture_let_go()).
  *
  * Before a later decode overwrites the buffer, wait until its own previous
  * decode has finished and, crucially, until every frame that referenced its
@@ -562,14 +626,23 @@ static int capture_buffer_bind(struct v4l2r_context *ctx,
 		if (index < 0) {
 			recycled = false;
 			index = capture_buffer_new(ctx);
-			if (index < 0)
-				return index;
 		}
+		/* a buffer let go is an orphan, or room for a new one when it
+		 * was made for a larger size */
+		if (index < 0 && capture_let_go(ctx)) {
+			index = find_cap(ctx);
+			recycled = index >= 0;
+			if (index < 0)
+				index = capture_buffer_new(ctx);
+		}
+		if (index < 0)
+			return index;
 
 		pthread_mutex_lock(&ctx->drv->mutex);
 		ctx->captures[index].surface = surface;
 		surface->ctx = ctx;
 		surface->capture_index = index;
+		surface->let_go = false;
 		pthread_mutex_unlock(&ctx->drv->mutex);
 
 		/*
@@ -885,7 +958,10 @@ static void context_restart_capture(struct v4l2r_context *ctx)
 	pthread_mutex_unlock(&ctx->drv->mutex);
 	memset(ctx->captures, 0, sizeof(ctx->captures));
 	ctx->nb_captures = 0;
+	ctx->captures_max = 0;
+	ctx->last_refs = 0;
 	ctx->pic.ref_mask = 0;
+	ctx->pic.kept_mask = 0;
 	ctx->streaming = false;
 	ctx->capture_chosen = false;
 }
@@ -1338,6 +1414,7 @@ targets:
 		}
 		surface->ctx = ctx;
 		surface->capture_index = -1;
+		surface->let_go = false;
 	}
 
 	*context_id = id;

@@ -173,6 +173,7 @@ struct v4l2r_surface {
 		bool interchange;
 	} va;
 	int capture_index;		/* CAPTURE buffer index, -1 if unbound */
+	bool let_go;			/* decoded, its buffer another's since */
 	VASurfaceStatus status;
 
 	uint32_t pixelformat;
@@ -254,6 +255,8 @@ struct v4l2r_capture_buffer {
 	 * ctx->completed reaches this value, i.e. until every frame that
 	 * references its current contents has finished decoding. */
 	uint64_t last_ref_seq;
+	/* Submission count of the last frame decoded into this buffer. */
+	uint64_t decode_seq;
 	/* Bytes it was created with, 0 for a buffer that is not there. The
 	 * kernel takes no smaller memory for it, whatever the format is now. */
 	size_t size;
@@ -276,6 +279,9 @@ struct v4l2r_picture {
 	 * as the codec resolves reference timestamps. Used to mark those
 	 * buffers as needed until this frame completes. */
 	uint64_t ref_mask;
+	/* Those it does not read but a later frame may (VP9's other slots):
+	 * they keep their buffers, capture_let_go(). */
+	uint64_t kept_mask;
 };
 
 struct v4l2r_buffer {
@@ -355,9 +361,15 @@ struct v4l2r_context {
 
 	struct v4l2r_capture_buffer captures[V4L2R_MAX_CAPTURE_BUFFERS];
 	unsigned int nb_captures;
+	/* The queue takes no more CAPTURE buffers than it had when one was
+	 * refused; 0 until then. */
+	unsigned int captures_max;
 
 	struct v4l2r_picture pic;
 	bool in_picture;
+	/* The buffers that the last frame submitted named and its own: all that
+	 * the next one may name, whatever has come of that one yet. */
+	uint64_t last_refs;
 	/* pic.ref_mask of a frame the codec holds back: not submitted yet, it
 	 * still names these buffers, whatever became of their surfaces. */
 	uint64_t held_refs;
@@ -504,6 +516,9 @@ static inline uint64_t v4l2r_capture_index_timestamp(int index)
  * Returns 0 when the surface is invalid, was never decoded, or was decoded
  * in another session (whose buffers the decoder cannot reach). */
 uint64_t v4l2r_surface_timestamp(struct v4l2r_context *ctx, VASurfaceID id);
+/* The surface keeps its CAPTURE buffer over the frame being assembled, which does
+ * not read it. */
+void v4l2r_surface_keep(struct v4l2r_context *ctx, VASurfaceID id);
 
 int v4l2r_set_controls(struct v4l2r_context *ctx, int request_fd,
 		       struct v4l2_ext_control *controls, unsigned int count);

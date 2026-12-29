@@ -311,8 +311,10 @@ VAStatus v4l2r_surface_ready(struct v4l2r_driver *drv,
 	v4l2r_flush_surface(drv, surface);
 
 	ctx = v4l2r_surface_context_get(drv, surface, &index);
-	if (!ctx)
+	if (!ctx) {
+		v4l2r_surface_settle(drv, surface, false);
 		return VA_STATUS_SUCCESS;
+	}
 
 	if (index >= 0) {
 		uint64_t t0 = v4l2r_now_ns();
@@ -323,7 +325,8 @@ VAStatus v4l2r_surface_ready(struct v4l2r_driver *drv,
 	}
 	v4l2r_context_put(ctx);
 
-	if (index >= 0 && status == VA_STATUS_SUCCESS)
+	/* with a CAPTURE buffer or without: it may have been let go since */
+	if (status == VA_STATUS_SUCCESS)
 		v4l2r_surface_settle(drv, surface, false);
 
 	return status;

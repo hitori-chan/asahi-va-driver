@@ -27,6 +27,14 @@
 /* Room kept at the tail of the OUTPUT buffer, zeroed before submission. */
 #define V4L2R_BITSTREAM_PADDING	64
 
+void v4l2r_surface_keep(struct v4l2r_context *ctx, VASurfaceID id)
+{
+	const struct v4l2r_surface *surface = V4L2R_SURFACE_GET(ctx->drv, id);
+
+	if (surface && surface->ctx == ctx && surface->capture_index >= 0)
+		ctx->pic.kept_mask |= UINT64_C(1) << surface->capture_index;
+}
+
 uint64_t v4l2r_surface_timestamp(struct v4l2r_context *ctx, VASurfaceID id)
 {
 	struct v4l2r_surface *surface = V4L2R_SURFACE_GET(ctx->drv, id);
@@ -463,6 +471,7 @@ VAStatus v4l2r_picture_begin(struct v4l2r_context *ctx,
 	ctx->pic.output = output;
 	ctx->pic.target = target;
 	ctx->pic.ref_mask = 0;
+	ctx->pic.kept_mask = 0;
 
 	return VA_STATUS_SUCCESS;
 }
@@ -561,6 +570,10 @@ static VAStatus queue_decode(struct v4l2r_context *ctx,
 				  target->capture_index, strerror(-ret));
 			goto fail;
 		}
+
+		ctx->captures[target->capture_index].decode_seq = ctx->submitted;
+		ctx->last_refs = ctx->pic.ref_mask | ctx->pic.kept_mask |
+				 UINT64_C(1) << target->capture_index;
 
 		/* ctx->submitted is now this frame's sequence number. Mark every
 		 * buffer it references as needed until this frame completes, so a
