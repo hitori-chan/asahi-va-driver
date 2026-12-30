@@ -142,6 +142,7 @@ struct vp9_context {
 
 	VADecPictureParameterBufferVP9 va_pic;
 	bool have_pic;
+	bool have_frame;
 
 	struct vp9_frame_header hdr;
 	struct v4l2_ctrl_vp9_frame frame;
@@ -747,6 +748,7 @@ static VAStatus vp9_begin_picture(struct v4l2r_context *ctx)
 	struct vp9_context *codec = ctx->codec_priv;
 
 	codec->have_pic = false;
+	codec->have_frame = false;
 	memset(&codec->hdr, 0, sizeof(codec->hdr));
 	memset(&codec->compressed_hdr, 0, sizeof(codec->compressed_hdr));
 	codec->reference_mode = 0;
@@ -789,6 +791,7 @@ static VAStatus vp9_render_buffer(struct v4l2r_context *ctx,
 				size - codec->va_pic.frame_header_length_in_bytes);
 
 		vp9_fill_frame(ctx);
+		codec->have_frame = true;
 
 		return v4l2r_append_output(ctx, data, size);
 	}
@@ -804,7 +807,7 @@ static VAStatus vp9_end_picture(struct v4l2r_context *ctx)
 	unsigned int count = 0;
 	bool resets;
 
-	if (!codec->have_pic)
+	if (!codec->have_pic || !codec->have_frame)
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 
 	/*
