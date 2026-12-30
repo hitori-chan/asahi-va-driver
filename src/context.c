@@ -1549,6 +1549,7 @@ static void picture_fail(struct v4l2r_context *ctx,
 		return;
 
 	v4l2r_picture_lost(ctx, surface);
+	ctx->told_failures++;
 	ctx->in_picture = false;
 	ctx->pic.output = NULL;
 	ctx->pic.target = NULL;

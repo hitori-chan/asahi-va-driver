@@ -203,6 +203,8 @@ struct v4l2r_surface {
 
 	/* Codec scratch, e.g. the AV1 order hint of the decoded frame. */
 	uint32_t codec_tag;
+	/* The context's told_failures when it was last decoded into (AV1). */
+	uint32_t told_failures;
 };
 
 VAStatus v4l2r_surface_prepare(struct v4l2r_driver *drv,
@@ -398,6 +400,8 @@ struct v4l2r_context {
 	bool picture_lost;
 	/* The pictures in a row that v4l2r_decode() failed. */
 	unsigned int failures;
+	/* The pictures the client was told had failed. */
+	uint32_t told_failures;
 	/* The kernel does not set the size of the running session. */
 	bool size_kept;
 	/* Taken over from a destroyed context, no picture decoded since. */
@@ -559,6 +563,9 @@ void v4l2r_picture_flush_held(struct v4l2r_context *ctx);
 /* A picture into the surface (or NULL) failed before the kernel had it. */
 void v4l2r_picture_lost(struct v4l2r_context *ctx,
 			struct v4l2r_surface *surface);
+
+/* Ends the picture without a decode: it needs one that was lost. */
+VAStatus v4l2r_decode_lost(struct v4l2r_context *ctx);
 
 /*
  * More than one picture lost: the pictures fail one after another, or none was

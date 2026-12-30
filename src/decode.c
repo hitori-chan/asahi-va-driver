@@ -803,6 +803,22 @@ void v4l2r_picture_lost(struct v4l2r_context *ctx, struct v4l2r_surface *surface
 	surface->status = VASurfaceReady;
 }
 
+/*
+ * The client had the lost picture's error; one that needs it is ready
+ * undecoded, as those the kernel refuses are (dequeue_buffer()), in memory of
+ * the session's layout.
+ */
+VAStatus v4l2r_decode_lost(struct v4l2r_context *ctx)
+{
+	VAStatus status;
+
+	status = v4l2r_decode_failing(ctx) ? VA_STATUS_ERROR_DECODING_ERROR :
+		 v4l2r_context_bind_surface(ctx, ctx->pic.target);
+	v4l2r_picture_lost(ctx, ctx->pic.target);
+
+	return status;
+}
+
 VAStatus v4l2r_decode(struct v4l2r_context *ctx,
 		      struct v4l2_ext_control *controls, unsigned int count,
 		      bool first_slice, bool last_slice)

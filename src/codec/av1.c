@@ -96,6 +96,7 @@ struct av1_context {
 	 * (heuristic fallback mask).
 	 */
 	bool pend_valid;
+	bool pend_lost; /* not to be decoded: av1_needs_lost() */
 	struct v4l2_ctrl_av1_sequence pend_sequence;
 	struct v4l2_ctrl_av1_frame pend_frame;
 	struct v4l2_ctrl_av1_film_grain pend_film_grain;
@@ -1119,6 +1120,43 @@ static uint8_t av1_fallback_refresh(const struct av1_context *codec)
 	return (uint8_t)~referenced;
 }
 
+/*
+ * A client told of a failure does not keep that picture (FFmpeg): the slots it
+ * was to refresh, which nothing names, still hold older ones, that the kernel
+ * finds. So after it no frame starts from the CDFs or projects the motion
+ * vectors of a picture from before: its symbols would be parsed wrong, on
+ * which the decoder may stop for two seconds. The kernel sees to references
+ * that are not there. A frame that reads neither goes out, though the older
+ * picture's order hint may go with it, which can mislead the parse too: nothing
+ * says which slots were hit, and to hold back every frame that may name one
+ * would hold back those by which the stream recovers.
+ */
+static bool av1_needs_lost(struct v4l2r_context *ctx)
+{
+	struct av1_context *codec = ctx->codec_priv;
+	const VADecPictureParameterBufferAV1 *pic = &codec->va_pic;
+	bool mvs = pic->pic_info_fields.bits.use_ref_frame_mvs;
+
+	if (codec->frame.frame_type == V4L2_AV1_KEY_FRAME ||
+	    codec->frame.frame_type == V4L2_AV1_INTRA_ONLY_FRAME ||
+	    pic->pic_info_fields.bits.error_resilient_mode)
+		return false;
+
+	for (int i = 0; i < 7; i++) {
+		const struct v4l2r_surface *ref;
+
+		if (i != pic->primary_ref_frame && !mvs)
+			continue;
+		ref = V4L2R_SURFACE_GET(ctx->drv,
+			pic->ref_frame_map[pic->ref_frame_idx[i] & 7]);
+		if (ref && ref->ctx == ctx &&
+		    ref->told_failures != ctx->told_failures)
+			return true;
+	}
+
+	return false;
+}
+
 /* Submit the held frame with the given refresh_frame_flags, temporarily
  * pointing the decode engine at its reserved OUTPUT buffer and target. */
 static VAStatus av1_submit_pending(struct v4l2r_context *ctx, uint8_t refresh)
@@ -1168,7 +1206,8 @@ static VAStatus av1_submit_pending(struct v4l2r_context *ctx, uint8_t refresh)
 
 	saved = ctx->pic;
 	ctx->pic = codec->pend_pic;
-	status = v4l2r_decode(ctx, controls, count, true, true);
+	status = codec->pend_lost ? v4l2r_decode_lost(ctx) :
+		 v4l2r_decode(ctx, controls, count, true, true);
 	ctx->pic = saved;
 	ctx->held_refs = 0;
 
@@ -1262,6 +1301,7 @@ static VAStatus av1_end_picture(struct v4l2r_context *ctx)
 	ctx->held_refs = ctx->pic.ref_mask;
 	codec->pend_current = codec->va_pic.current_frame;
 	codec->pend_fallback = av1_fallback_refresh(codec);
+	codec->pend_lost = av1_needs_lost(ctx);
 	codec->pend_valid = true;
 
 	/* The display picture is written once the frame is decoded; until
@@ -1289,6 +1329,7 @@ static VAStatus av1_end_picture(struct v4l2r_context *ctx)
 	 * context so a read of it triggers the deferred submit before syncing. */
 	if (ctx->pic.target) {
 		ctx->pic.target->codec_tag = codec->va_pic.order_hint;
+		ctx->pic.target->told_failures = ctx->told_failures;
 		ctx->pic.target->ctx = ctx;
 		ctx->pic.target->status = VASurfaceRendering;
 	}
