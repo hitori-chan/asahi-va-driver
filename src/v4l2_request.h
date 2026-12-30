@@ -27,6 +27,7 @@
 #define V4L2_REQUEST_H
 
 #include <linux/videodev2.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -575,6 +576,19 @@ VAStatus v4l2r_sync_capture(struct v4l2r_context *ctx, int capture_index);
  * buffer before it is overwritten by a new decode. */
 VAStatus v4l2r_wait_completed(struct v4l2r_context *ctx, uint64_t target);
 
+/*
+ * open() and ioctl() on a video device. Every call there takes the device's
+ * lock, which all its clients share, and a signal ends the wait for it: the
+ * call is made again. None is left out, for a picture given up for a signal is
+ * lost, and a queue half set up, or a frame with one buffer queued, is worse.
+ */
+int v4l2r_open(const char *path, int flags);
+int v4l2r_ioctl(int fd, unsigned long request, void *arg);
+
+/* poll() on one descriptor. A signal ends poll() whatever the handler's flags
+ * say: it waits again, for what is left of the time. */
+int v4l2r_poll(struct pollfd *pollfd, int timeout_ms);
+
 /* Non-blocking dequeue sweep, used by vaQuerySurfaceStatus. */
 void v4l2r_reap_capture(struct v4l2r_context *ctx);
 
@@ -587,6 +601,10 @@ void v4l2r_reap_capture(struct v4l2r_context *ctx);
 VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
 				    struct v4l2r_surface *surface);
 
+/* Take a CAPTURE buffer that is not queued from its surface, never to be used
+ * again. */
+void v4l2r_context_drop_capture(struct v4l2r_context *ctx, int index);
+
 /* Return a destroyed surface's CAPTURE buffer to the orphan free list. */
 void v4l2r_surface_release_capture(struct v4l2r_driver *drv,
 				   struct v4l2r_surface *surface);
@@ -594,10 +612,11 @@ void v4l2r_surface_release_capture(struct v4l2r_driver *drv,
 void v4l2r_context_close_parked(struct v4l2r_driver *drv);
 
 /* The first picture of a session taken over, its controls known: start the
- * CAPTURE side again if they do not go with its format. */
-void v4l2r_context_check_taken_over(struct v4l2r_context *ctx,
-				    struct v4l2_ext_control *controls,
-				    unsigned int count);
+ * CAPTURE side again if they do not go with its format. An error when the kernel
+ * took neither. */
+int v4l2r_context_check_taken_over(struct v4l2r_context *ctx,
+				   struct v4l2_ext_control *controls,
+				   unsigned int count);
 
 /* Let a surface of a parked session go, for a context that decodes into it. */
 void v4l2r_surface_unpark(struct v4l2r_driver *drv,

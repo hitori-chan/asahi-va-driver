@@ -295,11 +295,11 @@ static bool video_device_is_request_decoder(const char *path,
 	uint32_t output_type;
 	int fd;
 
-	fd = open(path, O_RDWR | O_NONBLOCK);
+	fd = v4l2r_open(path, O_RDWR | O_NONBLOCK);
 	if (fd < 0)
 		return false;
 
-	if (ioctl(fd, VIDIOC_QUERYCAP, &capability) < 0)
+	if (v4l2r_ioctl(fd, VIDIOC_QUERYCAP, &capability) < 0)
 		goto fail;
 
 	capabilities = (capability.capabilities & V4L2_CAP_DEVICE_CAPS) ?
@@ -321,7 +321,7 @@ static bool video_device_is_request_decoder(const char *path,
 	} else {
 		buffers.memory = V4L2_MEMORY_MMAP;
 		buffers.format.type = output_type;
-		if (ioctl(fd, VIDIOC_CREATE_BUFS, &buffers) < 0)
+		if (v4l2r_ioctl(fd, VIDIOC_CREATE_BUFS, &buffers) < 0)
 			goto fail;
 
 		if (!(buffers.capabilities & V4L2_BUF_CAP_SUPPORTS_REQUESTS))
@@ -331,7 +331,7 @@ static bool video_device_is_request_decoder(const char *path,
 	/* Collect the coded formats this decoder accepts. */
 	decoder->nb_pixelformats = 0;
 	fmtdesc.type = output_type;
-	while (ioctl(fd, VIDIOC_ENUM_FMT, &fmtdesc) >= 0 &&
+	while (v4l2r_ioctl(fd, VIDIOC_ENUM_FMT, &fmtdesc) >= 0 &&
 	       decoder->nb_pixelformats < V4L2R_MAX_PIXELFORMATS) {
 		decoder->pixelformats[decoder->nb_pixelformats++] =
 			fmtdesc.pixelformat;
@@ -463,11 +463,11 @@ static bool video_device_is_converter(const char *path,
 	unsigned int capabilities;
 	int fd;
 
-	fd = open(path, O_RDWR | O_NONBLOCK);
+	fd = v4l2r_open(path, O_RDWR | O_NONBLOCK);
 	if (fd < 0)
 		return false;
 
-	if (ioctl(fd, VIDIOC_QUERYCAP, &capability) < 0)
+	if (v4l2r_ioctl(fd, VIDIOC_QUERYCAP, &capability) < 0)
 		goto fail;
 
 	capabilities = (capability.capabilities & V4L2_CAP_DEVICE_CAPS) ?
@@ -482,7 +482,7 @@ static bool video_device_is_converter(const char *path,
 	/* Collect the source formats the converter reads. */
 	conv->nb_pixelformats = 0;
 	fmtdesc.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-	while (ioctl(fd, VIDIOC_ENUM_FMT, &fmtdesc) >= 0 &&
+	while (v4l2r_ioctl(fd, VIDIOC_ENUM_FMT, &fmtdesc) >= 0 &&
 	       conv->nb_pixelformats < V4L2R_MAX_PIXELFORMATS) {
 		const struct v4l2r_format_info *info =
 			v4l2r_format_by_pixelformat(fmtdesc.pixelformat);

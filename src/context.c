@@ -40,7 +40,7 @@ static int set_format(struct v4l2r_context *ctx, enum v4l2_buf_type type,
 	format.fmt.pix_mp.plane_fmt[0].sizeimage = buffersize;
 	format.fmt.pix_mp.num_planes = 1;
 
-	if (ioctl(ctx->video_fd, VIDIOC_S_FMT, &format) < 0)
+	if (v4l2r_ioctl(ctx->video_fd, VIDIOC_S_FMT, &format) < 0)
 		return -errno;
 
 	return 0;
@@ -56,7 +56,7 @@ static int query_buffer_capabilities(struct v4l2r_context *ctx,
 		.format.type = type,
 	};
 
-	if (ioctl(ctx->video_fd, VIDIOC_CREATE_BUFS, &buffers) < 0)
+	if (v4l2r_ioctl(ctx->video_fd, VIDIOC_CREATE_BUFS, &buffers) < 0)
 		return -errno;
 
 	*capabilities = buffers.capabilities;
@@ -69,7 +69,7 @@ static bool try_output_format(struct v4l2r_context *ctx, uint32_t pixelformat)
 		.type = ctx->output_format.type,
 	};
 
-	while (ioctl(ctx->video_fd, VIDIOC_ENUM_FMT, &fmtdesc) >= 0) {
+	while (v4l2r_ioctl(ctx->video_fd, VIDIOC_ENUM_FMT, &fmtdesc) >= 0) {
 		if (fmtdesc.pixelformat == pixelformat)
 			return true;
 		fmtdesc.index++;
@@ -84,7 +84,7 @@ static bool try_framesize(struct v4l2r_context *ctx, uint32_t pixelformat)
 		.pixel_format = pixelformat,
 	};
 
-	if (ioctl(ctx->video_fd, VIDIOC_ENUM_FRAMESIZES, &frmsize) < 0)
+	if (v4l2r_ioctl(ctx->video_fd, VIDIOC_ENUM_FRAMESIZES, &frmsize) < 0)
 		return errno == ENOTTY;
 
 	do {
@@ -102,7 +102,7 @@ static bool try_framesize(struct v4l2r_context *ctx, uint32_t pixelformat)
 			return true;
 
 		frmsize.index++;
-	} while (ioctl(ctx->video_fd, VIDIOC_ENUM_FRAMESIZES, &frmsize) >= 0);
+	} while (v4l2r_ioctl(ctx->video_fd, VIDIOC_ENUM_FRAMESIZES, &frmsize) >= 0);
 
 	return false;
 }
@@ -128,7 +128,7 @@ static int select_capture_format(struct v4l2r_context *ctx)
 	uint32_t best = 0;
 	int best_score = -1;
 
-	while (ioctl(ctx->video_fd, VIDIOC_ENUM_FMT, &fmtdesc) >= 0) {
+	while (v4l2r_ioctl(ctx->video_fd, VIDIOC_ENUM_FMT, &fmtdesc) >= 0) {
 		info = v4l2r_format_by_pixelformat(fmtdesc.pixelformat);
 		fmtdesc.index++;
 
@@ -156,7 +156,7 @@ static int select_capture_format(struct v4l2r_context *ctx)
 
 	/* Prefer the driver default over other non-linear candidates. */
 	if (best_score < 6 &&
-	    ioctl(ctx->video_fd, VIDIOC_G_FMT, &format) >= 0) {
+	    v4l2r_ioctl(ctx->video_fd, VIDIOC_G_FMT, &format) >= 0) {
 		info = v4l2r_format_by_pixelformat(format.fmt.pix_mp.pixelformat);
 		if (info && (!ctx->bit_depth || info->bit_depth == ctx->bit_depth))
 			best = info->pixelformat;
@@ -205,7 +205,7 @@ static int output_buffer_setup(struct v4l2r_context *ctx,
 	if (sizeimage)
 		buffers.format.fmt.pix_mp.plane_fmt[0].sizeimage = sizeimage;
 
-	if (ioctl(ctx->video_fd, VIDIOC_CREATE_BUFS, &buffers) < 0) {
+	if (v4l2r_ioctl(ctx->video_fd, VIDIOC_CREATE_BUFS, &buffers) < 0) {
 		v4l2r_log("failed to create OUTPUT buffer: %s\n",
 			  strerror(errno));
 		return -errno;
@@ -220,7 +220,7 @@ static int output_buffer_setup(struct v4l2r_context *ctx,
 	buffer.length = VIDEO_MAX_PLANES;
 	buffer.m.planes = planes;
 
-	if (ioctl(ctx->video_fd, VIDIOC_QUERYBUF, &buffer) < 0) {
+	if (v4l2r_ioctl(ctx->video_fd, VIDIOC_QUERYBUF, &buffer) < 0) {
 		v4l2r_log("failed to query OUTPUT buffer %u: %s\n",
 			  buffers.index, strerror(errno));
 		return -errno;
@@ -349,7 +349,7 @@ static int capture_buffer_new(struct v4l2r_context *ctx)
 		return -ENOSPC;
 	}
 
-	if (ioctl(ctx->video_fd, VIDIOC_CREATE_BUFS, &buffers) < 0) {
+	if (v4l2r_ioctl(ctx->video_fd, VIDIOC_CREATE_BUFS, &buffers) < 0) {
 		if (errno == ENOBUFS && live) {
 			ctx->captures_max = live;
 			v4l2r_trace("the queue takes no more than %u CAPTURE "
@@ -374,7 +374,7 @@ static int capture_buffer_new(struct v4l2r_context *ctx)
 	buffer.m.planes = planes;
 	buffer.memory = V4L2_MEMORY_DMABUF;
 
-	if (ioctl(ctx->video_fd, VIDIOC_QUERYBUF, &buffer) < 0) {
+	if (v4l2r_ioctl(ctx->video_fd, VIDIOC_QUERYBUF, &buffer) < 0) {
 		v4l2r_log("failed to query CAPTURE buffer %u: %s\n",
 			  buffers.index, strerror(errno));
 		return -errno;
@@ -417,7 +417,7 @@ static void capture_wait_readers(struct v4l2r_capture_buffer *capture)
 		if (capture->surface->dmabuf_fd[i] < 0)
 			continue;
 
-		poll(&pfd, 1, V4L2R_POLL_TIMEOUT_MS);
+		v4l2r_poll(&pfd, V4L2R_POLL_TIMEOUT_MS);
 	}
 }
 
@@ -457,7 +457,7 @@ static int find_cap(struct v4l2r_context *ctx)
 			return i;
 
 		capture_wait_idle(ctx, i);
-		if (ioctl(ctx->video_fd, VIDIOC_REMOVE_BUFS, &remove) == 0)
+		if (v4l2r_ioctl(ctx->video_fd, VIDIOC_REMOVE_BUFS, &remove) == 0)
 			ctx->captures[i].size = 0;
 	}
 
@@ -477,6 +477,21 @@ static void capture_unbind(struct v4l2r_context *ctx, int index)
 		capture->surface->capture_index = -1;
 	capture->surface = NULL;
 	pthread_mutex_unlock(&ctx->drv->mutex);
+}
+
+void v4l2r_context_drop_capture(struct v4l2r_context *ctx, int index)
+{
+	struct v4l2_remove_buffers remove = {
+		.index = index,
+		.count = 1,
+		.type = ctx->capture_format.type,
+	};
+
+	capture_unbind(ctx, index);
+	if (v4l2r_ioctl(ctx->video_fd, VIDIOC_REMOVE_BUFS, &remove) < 0)
+		v4l2r_log("CAPTURE buffer #%d stays, unused: %s\n", index,
+			  strerror(errno));
+	ctx->captures[index].size = 0;
 }
 
 /*
@@ -911,8 +926,8 @@ static int context_resize(struct v4l2r_context *ctx, unsigned int width,
 	if (ret < 0 ||
 	    set_format(ctx, ctx->capture_format.type,
 		       ctx->capture_format.fmt.pix_mp.pixelformat, 0) < 0 ||
-	    ioctl(ctx->video_fd, VIDIOC_G_FMT, &ctx->output_format) < 0 ||
-	    ioctl(ctx->video_fd, VIDIOC_G_FMT, &ctx->capture_format) < 0 ||
+	    v4l2r_ioctl(ctx->video_fd, VIDIOC_G_FMT, &ctx->output_format) < 0 ||
+	    v4l2r_ioctl(ctx->video_fd, VIDIOC_G_FMT, &ctx->capture_format) < 0 ||
 	    ctx->output_format.fmt.pix_mp.width < width ||
 	    ctx->output_format.fmt.pix_mp.height < height)
 		return -EIO;
@@ -941,10 +956,10 @@ static void context_restart_capture(struct v4l2r_context *ctx)
 
 	pthread_mutex_lock(&ctx->mutex);
 	type = ctx->output_format.type;
-	ioctl(ctx->video_fd, VIDIOC_STREAMOFF, &type);
+	v4l2r_ioctl(ctx->video_fd, VIDIOC_STREAMOFF, &type);
 	type = ctx->capture_format.type;
-	ioctl(ctx->video_fd, VIDIOC_STREAMOFF, &type);
-	if (ioctl(ctx->video_fd, VIDIOC_REQBUFS, &none) < 0)
+	v4l2r_ioctl(ctx->video_fd, VIDIOC_STREAMOFF, &type);
+	if (v4l2r_ioctl(ctx->video_fd, VIDIOC_REQBUFS, &none) < 0)
 		v4l2r_log("failed to free the CAPTURE buffers: %s\n",
 			  strerror(errno));
 	ctx->queued_output = 0;
@@ -971,27 +986,36 @@ static void context_restart_capture(struct v4l2r_context *ctx)
  * bits, monochrome and film grain. Where its CAPTURE format would not be the
  * session's, this is another stream, whose first frame needs none of the
  * pictures there. The kernel says so of the depth: it refuses the sequence's
- * control over buffers of another.
+ * control over buffers of another. After another error it is not known, and
+ * the next picture is looked at.
  */
-void v4l2r_context_check_taken_over(struct v4l2r_context *ctx,
-				    struct v4l2_ext_control *controls,
-				    unsigned int count)
+int v4l2r_context_check_taken_over(struct v4l2r_context *ctx,
+				   struct v4l2_ext_control *controls,
+				   unsigned int count)
 {
 	bool interchange = ctx->capture_format.fmt.pix_mp.pixelformat ==
 			   V4L2_PIX_FMT_APPLE_AX12;
+	int ret;
 
 	if (!ctx->taken_over)
-		return;
-	ctx->taken_over = false;
+		return 0;
 
 	/* a control set without a request would reach a running frame */
 	v4l2r_wait_completed(ctx, ctx->submitted);
 
 	if (ctx->pic.target->va.interchange)
 		ctx->interchange = true;
-	if ((interchange && (ctx->linear_only || !ctx->interchange)) ||
-	    v4l2r_set_controls(ctx, -1, controls, count) == -EBUSY)
+	if (interchange && (ctx->linear_only || !ctx->interchange))
+		ret = -EBUSY;
+	else
+		ret = v4l2r_set_controls(ctx, -1, controls, count);
+	if (ret == -EBUSY) {
 		context_restart_capture(ctx);
+		ret = 0;
+	}
+
+	ctx->taken_over = ret < 0;
+	return ret;
 }
 
 /*
@@ -1127,7 +1151,8 @@ VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
 			return VA_STATUS_ERROR_OPERATION_FAILED;
 		}
 
-		if (ioctl(ctx->video_fd, VIDIOC_G_FMT, &ctx->capture_format) < 0)
+		if (v4l2r_ioctl(ctx->video_fd, VIDIOC_G_FMT,
+				&ctx->capture_format) < 0)
 			return VA_STATUS_ERROR_OPERATION_FAILED;
 
 		ret = query_buffer_capabilities(ctx, ctx->capture_format.type,
@@ -1136,7 +1161,7 @@ VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
 			return VA_STATUS_ERROR_OPERATION_FAILED;
 
 		type = ctx->output_format.type;
-		if (ioctl(ctx->video_fd, VIDIOC_STREAMON, &type) < 0) {
+		if (v4l2r_ioctl(ctx->video_fd, VIDIOC_STREAMON, &type) < 0) {
 			v4l2r_log("failed to start OUTPUT streaming: %s\n",
 				  strerror(errno));
 			return VA_STATUS_ERROR_OPERATION_FAILED;
@@ -1152,7 +1177,7 @@ VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
 
 	if (starting) {
 		type = ctx->capture_format.type;
-		if (ioctl(ctx->video_fd, VIDIOC_STREAMON, &type) < 0) {
+		if (v4l2r_ioctl(ctx->video_fd, VIDIOC_STREAMON, &type) < 0) {
 			v4l2r_log("failed to start CAPTURE streaming: %s\n",
 				  strerror(errno));
 			return VA_STATUS_ERROR_OPERATION_FAILED;
@@ -1264,11 +1289,11 @@ VAStatus v4l2r_CreateContext(VADriverContextP va_ctx, VAConfigID config_id,
 	for (unsigned int i = 0; i < drv->nb_decoders; i++) {
 		decoder = &drv->decoders[i];
 
-		ctx->video_fd = open(decoder->video_path, O_RDWR | O_NONBLOCK);
+		ctx->video_fd = v4l2r_open(decoder->video_path, O_RDWR | O_NONBLOCK);
 		if (ctx->video_fd < 0)
 			continue;
 
-		if (ioctl(ctx->video_fd, VIDIOC_QUERYCAP, &capability) < 0)
+		if (v4l2r_ioctl(ctx->video_fd, VIDIOC_QUERYCAP, &capability) < 0)
 			goto next;
 
 		capabilities = (capability.capabilities & V4L2_CAP_DEVICE_CAPS) ?
@@ -1299,7 +1324,8 @@ VAStatus v4l2r_CreateContext(VADriverContextP va_ctx, VAConfigID config_id,
 		if (ret < 0)
 			goto next;
 
-		if (ioctl(ctx->video_fd, VIDIOC_G_FMT, &ctx->output_format) < 0)
+		if (v4l2r_ioctl(ctx->video_fd, VIDIOC_G_FMT,
+				&ctx->output_format) < 0)
 			goto next;
 
 		/* Query OUTPUT capabilities only now that the coded format is
@@ -1454,9 +1480,9 @@ static void context_teardown(struct v4l2r_context *ctx)
 
 	if (ctx->video_fd >= 0 && ctx->streaming) {
 		type = ctx->output_format.type;
-		ioctl(ctx->video_fd, VIDIOC_STREAMOFF, &type);
+		v4l2r_ioctl(ctx->video_fd, VIDIOC_STREAMOFF, &type);
 		type = ctx->capture_format.type;
-		ioctl(ctx->video_fd, VIDIOC_STREAMOFF, &type);
+		v4l2r_ioctl(ctx->video_fd, VIDIOC_STREAMOFF, &type);
 	}
 
 	vpp_ctx_destroy(ctx);

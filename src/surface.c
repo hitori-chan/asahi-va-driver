@@ -340,10 +340,10 @@ static int try_format(int fd, struct v4l2_format *out,
 	uint32_t height = c.fmt.pix_mp.height;
 	uint32_t pixelformat = c.fmt.pix_mp.pixelformat;
 
-	if (ioctl(fd, VIDIOC_S_FMT, &o) < 0)
+	if (v4l2r_ioctl(fd, VIDIOC_S_FMT, &o) < 0)
 		return 1;
 
-	if (ioctl(fd, VIDIOC_S_FMT, &c) < 0)
+	if (v4l2r_ioctl(fd, VIDIOC_S_FMT, &c) < 0)
 		return 1;
 
 	if (c.fmt.pix_mp.pixelformat != pixelformat ||
@@ -389,11 +389,11 @@ static int surface_alloc(struct v4l2r_decoder *dec,
 	bool mplane;
 	int fd, ret = 1;
 
-	fd = open(dec->video_path, O_RDWR | O_CLOEXEC);
+	fd = v4l2r_open(dec->video_path, O_RDWR | O_CLOEXEC);
 	if (fd < 0)
 		return fd;
 
-	if (ioctl(fd, VIDIOC_QUERYCAP, &capability) < 0)
+	if (v4l2r_ioctl(fd, VIDIOC_QUERYCAP, &capability) < 0)
 		goto done;
 
 	capabilities = (capability.capabilities & V4L2_CAP_DEVICE_CAPS) ?
@@ -426,10 +426,10 @@ static int surface_alloc(struct v4l2r_decoder *dec,
 		 * another format without the stream's controls keeps its own.
 		 */
 		out = *ctx_out;
-		if (ioctl(fd, VIDIOC_S_FMT, &out) < 0)
+		if (v4l2r_ioctl(fd, VIDIOC_S_FMT, &out) < 0)
 			goto done;
 		cap = *ctx_cap;
-		(void)ioctl(fd, VIDIOC_S_FMT, &cap);
+		(void)v4l2r_ioctl(fd, VIDIOC_S_FMT, &cap);
 		cap = *ctx_cap;
 	}
 
@@ -455,7 +455,7 @@ static int surface_alloc(struct v4l2r_decoder *dec,
 		buffers.flags = V4L2_MEMORY_FLAG_NON_COHERENT;
 #endif
 
-	if (ioctl(fd, VIDIOC_CREATE_BUFS, &buffers) < 0)
+	if (v4l2r_ioctl(fd, VIDIOC_CREATE_BUFS, &buffers) < 0)
 		goto done;
 
 #ifdef V4L2_MEMORY_FLAG_NON_COHERENT
@@ -469,7 +469,7 @@ static int surface_alloc(struct v4l2r_decoder *dec,
 	buffer.length = VIDEO_MAX_PLANES;
 	buffer.m.planes = planes;
 
-	if (ioctl(fd, VIDIOC_QUERYBUF, &buffer) < 0)
+	if (v4l2r_ioctl(fd, VIDIOC_QUERYBUF, &buffer) < 0)
 		goto done;
 
 	surface->nb_planes = buffer.length;
@@ -484,7 +484,7 @@ static int surface_alloc(struct v4l2r_decoder *dec,
 			.flags = O_RDWR | O_CLOEXEC,
 		};
 
-		if (ioctl(fd, VIDIOC_EXPBUF, &exportbuffer) < 0)
+		if (v4l2r_ioctl(fd, VIDIOC_EXPBUF, &exportbuffer) < 0)
 			goto done;
 
 		surface->dmabuf_fd[i] = exportbuffer.fd;

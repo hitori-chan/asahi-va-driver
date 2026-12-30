@@ -12,6 +12,7 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -74,7 +75,7 @@ int v4l2r_set_controls(struct v4l2r_context *ctx, int request_fd,
 	if (!controls || !count)
 		return 0;
 
-	if (ioctl(ctx->video_fd, VIDIOC_S_EXT_CTRLS, &ext_controls) < 0)
+	if (v4l2r_ioctl(ctx->video_fd, VIDIOC_S_EXT_CTRLS, &ext_controls) < 0)
 		return -errno;
 
 	return 0;
@@ -83,7 +84,7 @@ int v4l2r_set_controls(struct v4l2r_context *ctx, int request_fd,
 int v4l2r_query_control(struct v4l2r_context *ctx,
 			struct v4l2_query_ext_ctrl *control)
 {
-	if (ioctl(ctx->video_fd, VIDIOC_QUERY_EXT_CTRL, control) < 0)
+	if (v4l2r_ioctl(ctx->video_fd, VIDIOC_QUERY_EXT_CTRL, control) < 0)
 		return -errno;
 
 	return 0;
@@ -127,7 +128,7 @@ static int queue_buffer(struct v4l2r_context *ctx, struct v4l2_buffer *buffer)
 		buffer->m.planes = planes;
 	}
 
-	if (ioctl(ctx->video_fd, VIDIOC_QBUF, buffer) < 0)
+	if (v4l2r_ioctl(ctx->video_fd, VIDIOC_QBUF, buffer) < 0)
 		return -errno;
 
 	if (V4L2_TYPE_IS_OUTPUT(buffer->type)) {
@@ -152,28 +153,56 @@ static int queue_buffer(struct v4l2r_context *ctx, struct v4l2_buffer *buffer)
 	return 0;
 }
 
-static int queue_capture_buffer(struct v4l2r_context *ctx, uint32_t index)
+/* A CAPTURE buffer with its surface's memory; false without any. */
+static bool capture_buffer(struct v4l2r_context *ctx, uint32_t index,
+			   struct v4l2_buffer *buffer, struct v4l2_plane *planes)
 {
-	struct v4l2_plane planes[VIDEO_MAX_PLANES] = {0};
-	struct v4l2_buffer buffer = {
+	const struct v4l2r_surface *surface = ctx->captures[index].surface;
+
+	*buffer = (struct v4l2_buffer) {
 		.index = index,
 		.type = ctx->capture_format.type,
 		.memory = V4L2_MEMORY_DMABUF,
+		.length = surface->nb_planes,
+		.m.planes = planes,
 	};
-	struct v4l2r_surface *surface = ctx->captures[index].surface;
-
-	if (!surface->nb_planes)
-		return -EINVAL;
-
-	/* The decode writes over whatever the CPU last read of it. */
-	v4l2r_surface_device_wrote(ctx->drv, surface);
-
-	buffer.length = surface->nb_planes;
-	buffer.m.planes = planes;
 	for (unsigned int i = 0; i < surface->nb_planes; i++) {
 		planes[i].m.fd = surface->dmabuf_fd[i];
 		planes[i].length = surface->plane_size[i];
 	}
+
+	return surface->nb_planes;
+}
+
+/*
+ * What can fail of a CAPTURE buffer (its memory's size, its mapping), before
+ * anything is queued for the frame. A driver without the call has it at
+ * VIDIOC_QBUF.
+ */
+static int prepare_capture_buffer(struct v4l2r_context *ctx, uint32_t index)
+{
+	struct v4l2_plane planes[VIDEO_MAX_PLANES] = {0};
+	struct v4l2_buffer buffer;
+
+	if (!capture_buffer(ctx, index, &buffer, planes))
+		return -EINVAL;
+	if (v4l2r_ioctl(ctx->video_fd, VIDIOC_PREPARE_BUF, &buffer) < 0 &&
+	    errno != ENOTTY)
+		return -errno;
+
+	return 0;
+}
+
+static int queue_capture_buffer(struct v4l2r_context *ctx, uint32_t index)
+{
+	struct v4l2_plane planes[VIDEO_MAX_PLANES] = {0};
+	struct v4l2_buffer buffer;
+
+	if (!capture_buffer(ctx, index, &buffer, planes))
+		return -EINVAL;
+
+	/* The decode writes over whatever the CPU last read of it. */
+	v4l2r_surface_device_wrote(ctx->drv, ctx->captures[index].surface);
 
 	return queue_buffer(ctx, &buffer);
 }
@@ -208,7 +237,7 @@ static int dequeue_buffer(struct v4l2r_context *ctx, enum v4l2_buf_type type)
 		.m.planes = planes
 	};
 
-	if (ioctl(ctx->video_fd, VIDIOC_DQBUF, &buffer) < 0)
+	if (v4l2r_ioctl(ctx->video_fd, VIDIOC_DQBUF, &buffer) < 0)
 		return -errno;
 
 	if (V4L2_TYPE_IS_OUTPUT(type)) {
@@ -251,6 +280,42 @@ static void dequeue_completed_buffers(struct v4l2r_context *ctx,
 		continue;
 }
 
+int v4l2r_open(const char *path, int flags)
+{
+	int fd;
+
+	do
+		fd = open(path, flags);
+	while (fd < 0 && errno == EINTR);
+
+	return fd;
+}
+
+int v4l2r_ioctl(int fd, unsigned long request, void *arg)
+{
+	int ret;
+
+	do
+		ret = ioctl(fd, request, arg);
+	while (ret < 0 && errno == EINTR);
+
+	return ret;
+}
+
+int v4l2r_poll(struct pollfd *pollfd, int timeout_ms)
+{
+	uint64_t end = v4l2r_now_ns() + timeout_ms * UINT64_C(1000000);
+	int ret;
+
+	while ((ret = poll(pollfd, 1, timeout_ms)) < 0 && errno == EINTR) {
+		uint64_t now = v4l2r_now_ns();
+
+		timeout_ms = now < end ? (end - now + 999999) / 1000000 : 0;
+	}
+
+	return ret;
+}
+
 static int wait_on_capture_locked(struct v4l2r_context *ctx, uint32_t index)
 {
 	struct pollfd pollfd = {
@@ -262,7 +327,7 @@ static int wait_on_capture_locked(struct v4l2r_context *ctx, uint32_t index)
 		dequeue_completed_buffers(ctx, ctx->capture_format.type);
 
 	while (ctx->queued_capture & (UINT64_C(1) << index)) {
-		int ret = poll(&pollfd, 1, V4L2R_POLL_TIMEOUT_MS);
+		int ret = v4l2r_poll(&pollfd, V4L2R_POLL_TIMEOUT_MS);
 		if (ret <= 0)
 			return -EIO;
 
@@ -315,7 +380,7 @@ static int wait_completed_locked(struct v4l2r_context *ctx, uint64_t target)
 	 * Completion is in submission order, so this drains exactly the frames
 	 * submitted up to the target sequence. */
 	while (ctx->completed < target && ctx->queued_capture) {
-		int ret = poll(&pollfd, 1, V4L2R_POLL_TIMEOUT_MS);
+		int ret = v4l2r_poll(&pollfd, V4L2R_POLL_TIMEOUT_MS);
 		if (ret <= 0)
 			return -EIO;
 
@@ -371,7 +436,7 @@ static struct v4l2r_output_buffer *next_output(struct v4l2r_context *ctx)
 		dequeue_completed_buffers(ctx, ctx->output_format.type);
 
 	while (ctx->queued_output & (1u << output->index)) {
-		int ret = poll(&pollfd, 1, V4L2R_POLL_TIMEOUT_MS);
+		int ret = v4l2r_poll(&pollfd, V4L2R_POLL_TIMEOUT_MS);
 		if (ret <= 0)
 			goto fail;
 
@@ -409,7 +474,7 @@ static int wait_output_idle(struct v4l2r_context *ctx)
 		dequeue_completed_buffers(ctx, ctx->output_format.type);
 
 	while (ctx->queued_output) {
-		int ret = poll(&pollfd, 1, V4L2R_POLL_TIMEOUT_MS);
+		int ret = v4l2r_poll(&pollfd, V4L2R_POLL_TIMEOUT_MS);
 		if (ret <= 0)
 			return -EIO;
 
@@ -435,7 +500,7 @@ static int wait_on_request(struct v4l2r_context *ctx,
 	};
 
 	while (ctx->queued_request & (1u << output->index)) {
-		int ret = poll(&pollfd, 1, V4L2R_POLL_TIMEOUT_MS);
+		int ret = v4l2r_poll(&pollfd, V4L2R_POLL_TIMEOUT_MS);
 		if (ret <= 0)
 			break;
 
@@ -517,7 +582,7 @@ static VAStatus queue_decode(struct v4l2r_context *ctx,
 {
 	struct v4l2r_output_buffer *output = ctx->pic.output;
 	struct v4l2r_surface *target = ctx->pic.target;
-	bool attached = false;
+	bool attached = false, prepared = false;
 	uint32_t flags;
 	int ret;
 
@@ -552,6 +617,23 @@ static VAStatus queue_decode(struct v4l2r_context *ctx,
 		.tv_usec = target->capture_index + 1,
 	};
 
+	/*
+	 * The mem2mem queues pair their buffers in order, and neither gives one
+	 * back alone: one left there by a frame that failed would meet the next
+	 * frame's other half, and each later picture come out in the surface
+	 * before its own. So the CAPTURE buffer is queued last, once nothing
+	 * else can fail.
+	 */
+	if (first_slice) {
+		ret = prepare_capture_buffer(ctx, target->capture_index);
+		if (ret < 0) {
+			v4l2r_log("failed to prepare CAPTURE buffer %d: %s\n",
+				  target->capture_index, strerror(-ret));
+			goto fail;
+		}
+		prepared = true;
+	}
+
 	flags = last_slice ? 0 : V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF;
 	ret = queue_output_buffer(ctx, output, flags);
 	if (ret < 0) {
@@ -560,6 +642,18 @@ static VAStatus queue_decode(struct v4l2r_context *ctx,
 		goto fail;
 	}
 	attached = true;
+
+	if (!ctx->requestless) {
+		if (ioctl(output->request_fd, MEDIA_REQUEST_IOC_QUEUE) < 0) {
+			ret = -errno;
+			v4l2r_log("failed to queue request %d: %s\n",
+				  output->request_fd, strerror(errno));
+			goto fail;
+		}
+
+		ctx->queued_request |= 1u << output->index;
+		attached = false;
+	}
 
 	if (first_slice) {
 		/* Queue the specific CAPTURE buffer tied to the target
@@ -583,17 +677,6 @@ static VAStatus queue_decode(struct v4l2r_context *ctx,
 				ctx->captures[i].last_ref_seq = ctx->submitted;
 		}
 	}
-
-	if (!ctx->requestless) {
-		if (ioctl(output->request_fd, MEDIA_REQUEST_IOC_QUEUE) < 0) {
-			ret = -errno;
-			v4l2r_log("failed to queue request %d: %s\n",
-				  output->request_fd, strerror(errno));
-			goto fail;
-		}
-
-		ctx->queued_request |= 1u << output->index;
-	}
 	target->status = VASurfaceRendering;
 
 	pthread_mutex_unlock(&ctx->mutex);
@@ -604,9 +687,12 @@ fail:
 	 * will never be dequeued; the REINIT in wait_on_request() releases
 	 * it when the ring comes back around, so waiting for a dequeue would
 	 * only stall next_output(). */
-	if (attached)
+	if (attached && !ctx->requestless)
 		ctx->queued_output &= ~(1u << output->index);
 	pthread_mutex_unlock(&ctx->mutex);
+	/* A prepared buffer keeps the memory it was prepared with. */
+	if (prepared)
+		v4l2r_context_drop_capture(ctx, target->capture_index);
 	return VA_STATUS_ERROR_OPERATION_FAILED;
 }
 
@@ -616,18 +702,21 @@ static VAStatus decode_frame(struct v4l2r_context *ctx,
 			     bool last_slice)
 {
 	VAStatus status;
-
-	v4l2r_context_check_taken_over(ctx, controls, count);
+	int ret;
 
 	/* First submission of the context configures the CAPTURE side using
 	 * the codec controls that are now known (e.g. SPS bit depth). Set
 	 * them without a request first so the driver can base its CAPTURE
-	 * format decision on them. */
-	if (!ctx->streaming) {
-		int ret = v4l2r_set_controls(ctx, -1, controls, count);
-		if (ret < 0)
-			v4l2r_log("failed to set initial controls: %s\n",
-				  strerror(-ret));
+	 * format decision on them. Without them the format would be a default,
+	 * for as long as the context lives: the picture fails instead, and the
+	 * next one sets them. */
+	ret = v4l2r_context_check_taken_over(ctx, controls, count);
+	if (!ret && !ctx->streaming)
+		ret = v4l2r_set_controls(ctx, -1, controls, count);
+	if (ret < 0) {
+		v4l2r_log("failed to set initial controls: %s\n",
+			  strerror(-ret));
+		return VA_STATUS_ERROR_OPERATION_FAILED;
 	}
 
 	/* Bind a fresh CAPTURE buffer to the target once per frame (on its

@@ -437,7 +437,7 @@ static int vpp_set_format(int fd, enum v4l2_buf_type type,
 		    cm->quantization)
 			format->fmt.pix_mp.flags |= V4L2_PIX_FMT_FLAG_SET_CSC;
 
-		if (ioctl(fd, VIDIOC_S_FMT, format) < 0)
+		if (v4l2r_ioctl(fd, VIDIOC_S_FMT, format) < 0)
 			return -errno;
 
 		if (format->fmt.pix_mp.pixelformat != fmt->pixfmt ||
@@ -467,7 +467,7 @@ static int vpp_set_control(int fd, uint32_t id, int32_t value)
 		.value = value,
 	};
 
-	return ioctl(fd, VIDIOC_S_CTRL, &control) < 0 ? -errno : 0;
+	return v4l2r_ioctl(fd, VIDIOC_S_CTRL, &control) < 0 ? -errno : 0;
 }
 
 static int vpp_set_rect(int fd, enum v4l2_buf_type type, uint32_t target,
@@ -484,7 +484,7 @@ static int vpp_set_rect(int fd, enum v4l2_buf_type type, uint32_t target,
 		},
 	};
 
-	return ioctl(fd, VIDIOC_S_SELECTION, &selection) < 0 ? -errno : 0;
+	return v4l2r_ioctl(fd, VIDIOC_S_SELECTION, &selection) < 0 ? -errno : 0;
 }
 
 /*
@@ -518,7 +518,7 @@ static VAStatus vpp_configure(struct v4l2r_context *ctx,
 
 	vpp_teardown(vpp);
 
-	vpp->fd = open(drv->converter.video_path, O_RDWR | O_NONBLOCK);
+	vpp->fd = v4l2r_open(drv->converter.video_path, O_RDWR | O_NONBLOCK);
 	if (vpp->fd < 0)
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 
@@ -560,7 +560,7 @@ static VAStatus vpp_configure(struct v4l2r_context *ctx,
 		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
 		.memory = V4L2_MEMORY_DMABUF,
 	};
-	if (ioctl(vpp->fd, VIDIOC_REQBUFS, &reqbufs) < 0 || !reqbufs.count)
+	if (v4l2r_ioctl(vpp->fd, VIDIOC_REQBUFS, &reqbufs) < 0 || !reqbufs.count)
 		goto fail;
 
 	reqbufs = (struct v4l2_requestbuffers) {
@@ -568,14 +568,14 @@ static VAStatus vpp_configure(struct v4l2r_context *ctx,
 		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
 		.memory = V4L2_MEMORY_DMABUF,
 	};
-	if (ioctl(vpp->fd, VIDIOC_REQBUFS, &reqbufs) < 0 || !reqbufs.count)
+	if (v4l2r_ioctl(vpp->fd, VIDIOC_REQBUFS, &reqbufs) < 0 || !reqbufs.count)
 		goto fail;
 
 	type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-	if (ioctl(vpp->fd, VIDIOC_STREAMON, &type) < 0)
+	if (v4l2r_ioctl(vpp->fd, VIDIOC_STREAMON, &type) < 0)
 		goto fail;
 	type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-	if (ioctl(vpp->fd, VIDIOC_STREAMON, &type) < 0)
+	if (v4l2r_ioctl(vpp->fd, VIDIOC_STREAMON, &type) < 0)
 		goto fail;
 
 	vpp->src.fmt = src_fmt;
@@ -622,7 +622,7 @@ static VAStatus vpp_run(struct vpp_ctx *vpp,
 		.length = 1,
 		.m.planes = planes,
 	};
-	if (ioctl(vpp->fd, VIDIOC_QBUF, &buffer) < 0)
+	if (v4l2r_ioctl(vpp->fd, VIDIOC_QBUF, &buffer) < 0)
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 
 	memset(planes, 0, sizeof(planes));
@@ -634,7 +634,7 @@ static VAStatus vpp_run(struct vpp_ctx *vpp,
 		.length = 1,
 		.m.planes = planes,
 	};
-	if (ioctl(vpp->fd, VIDIOC_QBUF, &buffer) < 0)
+	if (v4l2r_ioctl(vpp->fd, VIDIOC_QBUF, &buffer) < 0)
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 
 	memset(planes, 0, sizeof(planes));
@@ -644,9 +644,9 @@ static VAStatus vpp_run(struct vpp_ctx *vpp,
 		.length = 1,
 		.m.planes = planes,
 	};
-	while (ioctl(vpp->fd, VIDIOC_DQBUF, &buffer) < 0) {
+	while (v4l2r_ioctl(vpp->fd, VIDIOC_DQBUF, &buffer) < 0) {
 		if (errno != EAGAIN ||
-		    poll(&pollfd, 1, V4L2R_CONVERT_TIMEOUT_MS) <= 0)
+		    v4l2r_poll(&pollfd, V4L2R_CONVERT_TIMEOUT_MS) <= 0)
 			return VA_STATUS_ERROR_OPERATION_FAILED;
 	}
 	if (buffer.flags & V4L2_BUF_FLAG_ERROR)
@@ -659,7 +659,7 @@ static VAStatus vpp_run(struct vpp_ctx *vpp,
 		.length = 1,
 		.m.planes = planes,
 	};
-	if (ioctl(vpp->fd, VIDIOC_DQBUF, &buffer) < 0)
+	if (v4l2r_ioctl(vpp->fd, VIDIOC_DQBUF, &buffer) < 0)
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 
 	return VA_STATUS_SUCCESS;
