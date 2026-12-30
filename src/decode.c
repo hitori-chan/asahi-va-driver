@@ -816,11 +816,12 @@ static void surface_lost(struct v4l2r_context *ctx, struct v4l2r_surface *surfac
 	if (surface->ctx && surface->capture_index >= 0) {
 		int index = surface->capture_index;
 
-		if (v4l2r_sync_capture(ctx, index) != VA_STATUS_SUCCESS ||
-		    v4l2r_wait_completed(ctx, ctx->captures[index].last_ref_seq) !=
-		    VA_STATUS_SUCCESS)
+		/* its older decode, which makes it ready itself */
+		if (v4l2r_sync_capture(ctx, index) != VA_STATUS_SUCCESS)
 			return;
-		v4l2r_surface_release_capture(ctx->drv, surface);
+		if (v4l2r_wait_completed(ctx, ctx->captures[index].last_ref_seq) ==
+		    VA_STATUS_SUCCESS)
+			v4l2r_surface_release_capture(ctx->drv, surface);
 	}
 	surface->status = VASurfaceReady;
 }
