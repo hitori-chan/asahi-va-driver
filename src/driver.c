@@ -454,6 +454,18 @@ static void enumerate_decoders(struct v4l2r_driver *drv)
 		probe_video_devices(drv);
 }
 
+static bool video_device_has_format(int fd, enum v4l2_buf_type type,
+				    uint32_t pixelformat)
+{
+	struct v4l2_fmtdesc fmtdesc = { .type = type };
+
+	for (; v4l2r_ioctl(fd, VIDIOC_ENUM_FMT, &fmtdesc) >= 0; fmtdesc.index++)
+		if (fmtdesc.pixelformat == pixelformat)
+			return true;
+
+	return false;
+}
+
 /* A usable format converter is a plain (non-request) mem2mem device */
 static bool video_device_is_converter(const char *path,
 				      struct v4l2r_converter *conv)
@@ -475,6 +487,14 @@ static bool video_device_is_converter(const char *path,
 
 	if (!(capabilities & V4L2_CAP_STREAMING) ||
 	    !(capabilities & V4L2_CAP_VIDEO_M2M_MPLANE))
+		goto fail;
+
+	/* It takes a surface and makes one. An encoder reads raw formats too,
+	 * and other than a surface's (ProRes and JPEG: NV16), but writes none. */
+	if (!video_device_has_format(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+				     V4L2_PIX_FMT_NV12) ||
+	    !video_device_has_format(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+				     V4L2_PIX_FMT_NV12))
 		goto fail;
 
 	snprintf(conv->card, sizeof(conv->card), "%s", capability.card);
