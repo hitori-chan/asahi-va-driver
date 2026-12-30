@@ -570,8 +570,11 @@ void v4l2r_picture_flush_held(struct v4l2r_context *ctx);
 void v4l2r_picture_lost(struct v4l2r_context *ctx,
 			struct v4l2r_surface *surface);
 
-/* Ends the picture without a decode: it needs one that was lost. */
-VAStatus v4l2r_decode_lost(struct v4l2r_context *ctx);
+/* Ends the picture without a decode: it needs one that was lost. The controls
+ * are those the kernel chooses its CAPTURE formats by. */
+VAStatus v4l2r_decode_lost(struct v4l2r_context *ctx,
+			   struct v4l2_ext_control *controls,
+			   unsigned int count);
 
 /*
  * More than one picture lost: the pictures fail one after another, or none was

@@ -818,14 +818,14 @@ static VAStatus vp9_end_picture(struct v4l2r_context *ctx)
 				       V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT) ||
 		 (codec->frame.flags & V4L2_VP9_FRAME_FLAG_INTRA_ONLY &&
 		  codec->frame.reset_frame_context == V4L2_VP9_RESET_FRAME_CTX_ALL);
-	if (ctx->picture_lost && !resets)
-		return v4l2r_decode_lost(ctx);
 
 	controls[count++] = (struct v4l2_ext_control) {
 		.id = V4L2_CID_STATELESS_VP9_FRAME,
 		.ptr = &codec->frame,
 		.size = sizeof(codec->frame),
 	};
+	if (ctx->picture_lost && !resets)
+		return v4l2r_decode_lost(ctx, controls, count);
 
 	if (codec->has_compressed_hdr) {
 		controls[count++] = (struct v4l2_ext_control) {

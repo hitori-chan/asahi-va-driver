@@ -1139,25 +1139,37 @@ static uint8_t av1_fallback_refresh(const struct av1_context *codec)
  * picture's order hint may go with it, which can mislead the parse too: nothing
  * says which slots were hit, and to hold back every frame that may name one
  * would hold back those by which the stream recovers.
+ *
+ * Nor does a frame go out that names no surface as a reference: the order hint
+ * went with it, VA-API carries none, and by the seven of them a frame's symbols
+ * are parsed (the references' sides, the compound contexts, the skip mode's
+ * pair).
  */
 static bool av1_needs_lost(struct v4l2r_context *ctx)
 {
 	struct av1_context *codec = ctx->codec_priv;
 	const VADecPictureParameterBufferAV1 *pic = &codec->va_pic;
+	bool resilient = pic->pic_info_fields.bits.error_resilient_mode;
 	bool mvs = pic->pic_info_fields.bits.use_ref_frame_mvs;
 
 	if (codec->frame.frame_type == V4L2_AV1_KEY_FRAME ||
-	    codec->frame.frame_type == V4L2_AV1_INTRA_ONLY_FRAME ||
-	    pic->pic_info_fields.bits.error_resilient_mode)
+	    codec->frame.frame_type == V4L2_AV1_INTRA_ONLY_FRAME)
 		return false;
 
 	for (int i = 0; i < 7; i++) {
 		const struct v4l2r_surface *ref;
 
-		if (i != pic->primary_ref_frame && !mvs)
-			continue;
 		ref = V4L2R_SURFACE_GET(ctx->drv,
 			pic->ref_frame_map[pic->ref_frame_idx[i] & 7]);
+		if (!ref && codec->sequence.order_hint_bits) {
+			if (!ctx->ref_missing)
+				v4l2r_log("av1: a reference is no surface: the "
+					  "frames that name one are not decoded\n");
+			ctx->ref_missing = true;
+			return true;
+		}
+		if (resilient || (i != pic->primary_ref_frame && !mvs))
+			continue;
 		if (ref && ref->ctx == ctx &&
 		    ref->told_failures != ctx->told_failures)
 			return true;
@@ -1215,7 +1227,8 @@ static VAStatus av1_submit_pending(struct v4l2r_context *ctx, uint8_t refresh)
 
 	saved = ctx->pic;
 	ctx->pic = codec->pend_pic;
-	status = codec->pend_lost ? v4l2r_decode_lost(ctx) :
+	/* of one left out the sequence alone, the first of them */
+	status = codec->pend_lost ? v4l2r_decode_lost(ctx, controls, 1) :
 		 v4l2r_decode(ctx, controls, count, true, true);
 	ctx->pic = saved;
 	ctx->held_refs = 0;

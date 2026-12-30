@@ -1233,6 +1233,9 @@ VAStatus v4l2r_CreateContext(VADriverContextP va_ctx, VAConfigID config_id,
 
 		ctx->config_id = config_id;
 		ctx->ref_missing = false;
+		/* the context's before: else each picture ahead of this one's
+		 * key frame would be an error (v4l2r_decode_failing()) */
+		ctx->failures = 0;
 		v4l2r_log("decoding %s at %dx%d in the %ux%u session of the "
 			  "context before\n", ctx->codec->name, picture_width,
 			  picture_height, ctx->picture_width,

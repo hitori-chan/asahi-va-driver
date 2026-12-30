@@ -706,20 +706,20 @@ fail:
 	return VA_STATUS_ERROR_OPERATION_FAILED;
 }
 
-static VAStatus decode_frame(struct v4l2r_context *ctx,
-			     struct v4l2_ext_control *controls,
-			     unsigned int count, bool first_slice,
-			     bool last_slice)
+/*
+ * Ahead of the bind, which makes a context's first CAPTURE buffer: it
+ * configures the CAPTURE side using the codec controls that are now known (e.g.
+ * SPS bit depth). Set them without a request first so the driver can base its
+ * CAPTURE format decision on them. Without them the format would be a default,
+ * for as long as the context lives: the picture fails instead, and the next one
+ * sets them.
+ */
+static VAStatus set_format_controls(struct v4l2r_context *ctx,
+				    struct v4l2_ext_control *controls,
+				    unsigned int count)
 {
-	VAStatus status;
 	int ret;
 
-	/* First submission of the context configures the CAPTURE side using
-	 * the codec controls that are now known (e.g. SPS bit depth). Set
-	 * them without a request first so the driver can base its CAPTURE
-	 * format decision on them. Without them the format would be a default,
-	 * for as long as the context lives: the picture fails instead, and the
-	 * next one sets them. */
 	ret = v4l2r_context_check_taken_over(ctx, controls, count);
 	if (!ret && !ctx->streaming)
 		ret = v4l2r_set_controls(ctx, -1, controls, count);
@@ -728,6 +728,20 @@ static VAStatus decode_frame(struct v4l2r_context *ctx,
 			  strerror(-ret));
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 	}
+
+	return VA_STATUS_SUCCESS;
+}
+
+static VAStatus decode_frame(struct v4l2r_context *ctx,
+			     struct v4l2_ext_control *controls,
+			     unsigned int count, bool first_slice,
+			     bool last_slice)
+{
+	VAStatus status;
+
+	status = set_format_controls(ctx, controls, count);
+	if (status != VA_STATUS_SUCCESS)
+		return status;
 
 	/* Bind a fresh CAPTURE buffer to the target once per frame (on its
 	 * first slice); this also performs the one-time CAPTURE queue setup
@@ -787,26 +801,14 @@ static void not_decoded(struct v4l2r_context *ctx, struct v4l2r_surface *surface
 }
 
 /*
- * A picture that fails in this driver is a loss that the kernel does not see.
- * The VP9 and AV1 frames after it are coded with what it would have left behind:
- * they are parsed wrong, and the decoder may stop for two seconds, every
- * client's. So its surface loses its CAPTURE buffer, whose timestamp names an
- * older picture: the kernel then refuses the AV1 frames that need the lost one,
- * as after a loss of its own. VP9's state is in no surface: vp9_end_picture()
- * waits for a frame that resets it. The surface is ready, no decode of it is
- * coming. An older decode into its memory, and the frames that read that, are
- * waited for, as before a new one: what held them up fails the picture as well.
+ * No decode of the surface's picture is coming, so it is ready. It loses its
+ * CAPTURE buffer, whose timestamp names an older picture: the kernel then
+ * refuses the AV1 frames that need this one, as after a loss of its own. An
+ * older decode into its memory, and the frames that read that, are waited for,
+ * as before a new one: what held them up fails the picture as well.
  */
-void v4l2r_picture_lost(struct v4l2r_context *ctx, struct v4l2r_surface *surface)
+static void surface_lost(struct v4l2r_context *ctx, struct v4l2r_surface *surface)
 {
-	if (!ctx->codec || !ctx->codec->session_outlives_context)
-		return;
-
-	if (!ctx->picture_lost)
-		v4l2r_log("%s: a picture is lost, those that need it are not decoded\n",
-			  ctx->codec->name);
-	ctx->picture_lost = true;
-
 	if (!surface || (surface->ctx && surface->ctx != ctx))
 		return;
 	not_decoded(ctx, surface);
@@ -824,18 +826,48 @@ void v4l2r_picture_lost(struct v4l2r_context *ctx, struct v4l2r_surface *surface
 }
 
 /*
- * The client had the lost picture's error; one that needs it is ready
- * undecoded, as those the kernel refuses are (dequeue_buffer()), in memory of
- * the session's layout.
+ * A picture that fails in this driver is a loss that the kernel does not see.
+ * The VP9 and AV1 frames after it are coded with what it would have left behind:
+ * they are parsed wrong, and the decoder may stop for two seconds, every
+ * client's. The kernel sees to AV1's (surface_lost()). VP9's state is in no
+ * surface: vp9_end_picture() waits for a frame that resets it.
  */
-VAStatus v4l2r_decode_lost(struct v4l2r_context *ctx)
+void v4l2r_picture_lost(struct v4l2r_context *ctx, struct v4l2r_surface *surface)
 {
-	VAStatus status;
+	if (!ctx->codec || !ctx->codec->session_outlives_context)
+		return;
+
+	if (!ctx->picture_lost)
+		v4l2r_log("%s: a picture is lost, those that need it are not decoded\n",
+			  ctx->codec->name);
+	ctx->picture_lost = true;
+	surface_lost(ctx, surface);
+}
+
+/*
+ * The client had the lost picture's error, or named no surface as a reference;
+ * the picture that needs it is ready undecoded, as those the kernel refuses are
+ * (dequeue_buffer()), in memory of the session's layout. It is no loss of the
+ * driver's own: a stream joined past its key frame begins with many, and to be
+ * told of each a player would leave hardware decoding (v4l2r_decode_failing()).
+ */
+VAStatus v4l2r_decode_lost(struct v4l2r_context *ctx,
+			   struct v4l2_ext_control *controls,
+			   unsigned int count)
+{
+	VAStatus status = VA_STATUS_ERROR_DECODING_ERROR;
 
 	not_decoded(ctx, ctx->pic.target);
-	status = v4l2r_decode_failing(ctx) ? VA_STATUS_ERROR_DECODING_ERROR :
-		 v4l2r_context_bind_surface(ctx, ctx->pic.target);
-	v4l2r_picture_lost(ctx, ctx->pic.target);
+	if (!v4l2r_decode_failing(ctx)) {
+		/* it may be the context's first: its format is the stream's */
+		status = set_format_controls(ctx, controls, count);
+		if (status == VA_STATUS_SUCCESS)
+			status = v4l2r_context_bind_surface(ctx, ctx->pic.target);
+	}
+	if (status == VA_STATUS_SUCCESS)
+		surface_lost(ctx, ctx->pic.target);
+	else
+		v4l2r_picture_lost(ctx, ctx->pic.target);
 
 	return status;
 }
