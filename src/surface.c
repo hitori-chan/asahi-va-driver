@@ -197,6 +197,45 @@ VAStatus v4l2r_SyncSurface(VADriverContextP va_ctx, VASurfaceID render_target)
 	return v4l2r_surface_ready(drv, surface);
 }
 
+/*
+ * The error of a picture that is not there whole. Its calls may all have been a
+ * success: one that failed while held back, one left out for want of a lost
+ * one, one that the kernel gave back in error, or what is made of these (film
+ * grain, video processing). vaSyncSurface() does not return it: FFmpeg's copy
+ * fails on it (dequeue_buffer()). va.h has a client ask after a success too.
+ * Which blocks are hit is not known: all are named.
+ */
+VAStatus v4l2r_QuerySurfaceError(VADriverContextP va_ctx,
+				 VASurfaceID render_target,
+				 VAStatus error_status, void **error_info)
+{
+	struct v4l2r_surface *surface;
+	uint32_t mbs;
+
+	(void)error_status;
+
+	surface = V4L2R_SURFACE_GET(v4l2r_driver(va_ctx), render_target);
+	if (!surface)
+		return VA_STATUS_ERROR_INVALID_SURFACE;
+
+	mbs = ((surface->va.width + 15) / 16) *
+	      ((surface->va.height + 15) / 16);
+	memset(surface->errors, 0, sizeof(surface->errors));
+	surface->errors[0].status = -1;		/* the end of the list */
+	if (surface->failed) {
+		surface->errors[0] = (VASurfaceDecodeMBErrors) {
+			.status = 1,
+			.end_mb = mbs ? mbs - 1 : 0,
+			.decode_error_type = surface->error,
+			.num_mb = mbs,
+		};
+		surface->errors[1].status = -1;
+	}
+
+	*error_info = surface->errors;
+	return VA_STATUS_SUCCESS;
+}
+
 VAStatus v4l2r_QuerySurfaceStatus(VADriverContextP va_ctx,
 				  VASurfaceID render_target,
 				  VASurfaceStatus *status)

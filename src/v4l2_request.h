@@ -176,6 +176,12 @@ struct v4l2r_surface {
 	int capture_index;		/* CAPTURE buffer index, -1 if unbound */
 	bool let_go;			/* decoded, its buffer another's since */
 	VASurfaceStatus status;
+	/* Its picture was not decoded, or in error: vaQuerySurfaceError() names
+	 * it, up to the next one written here. Set under the context's mutex
+	 * before the CAPTURE buffer is let go: without one nobody waits. */
+	bool failed;
+	VADecodeErrorType error;
+	VASurfaceDecodeMBErrors errors[2];	/* what that call gives */
 
 	uint32_t pixelformat;
 	uint32_t width;
@@ -679,6 +685,9 @@ VAStatus v4l2r_SyncSurface(VADriverContextP va_ctx, VASurfaceID render_target);
 VAStatus v4l2r_QuerySurfaceStatus(VADriverContextP va_ctx,
 				  VASurfaceID render_target,
 				  VASurfaceStatus *status);
+VAStatus v4l2r_QuerySurfaceError(VADriverContextP va_ctx,
+				 VASurfaceID render_target,
+				 VAStatus error_status, void **error_info);
 VAStatus v4l2r_QuerySurfaceAttributes(VADriverContextP va_ctx, VAConfigID config,
 				      VASurfaceAttrib *attrib_list,
 				      unsigned int *num_attribs);

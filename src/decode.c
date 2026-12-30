@@ -259,15 +259,24 @@ static int dequeue_buffer(struct v4l2r_context *ctx, enum v4l2_buf_type type)
 		 * no decode, and FFmpeg's copy (hwdownload, mpv's vaapi-copy)
 		 * fails, on which mpv leaves hardware decoding for the rest of
 		 * the file and ffmpeg ends, where the stream mends by itself at
-		 * its next key frame.
+		 * its next key frame. vaQuerySurfaceError() names it.
 		 */
 		if (buffer.flags & V4L2_BUF_FLAG_ERROR)
 			v4l2r_trace("CAPTURE #%u: the frame is in error\n",
 				    buffer.index);
 		if (buffer.index < ctx->nb_captures &&
-		    ctx->captures[buffer.index].surface)
-			ctx->captures[buffer.index].surface->status =
-				VASurfaceReady;
+		    ctx->captures[buffer.index].surface) {
+			struct v4l2r_surface *surface =
+				ctx->captures[buffer.index].surface;
+
+			/* or the next picture into it has failed already */
+			if (buffer.flags & V4L2_BUF_FLAG_ERROR &&
+			    !surface->failed) {
+				surface->failed = true;
+				surface->error = VADecodeMBError;
+			}
+			surface->status = VASurfaceReady;
+		}
 	}
 
 	return 0;
@@ -665,6 +674,7 @@ static VAStatus queue_decode(struct v4l2r_context *ctx,
 			goto fail;
 		}
 
+		target->failed = false;
 		ctx->captures[target->capture_index].decode_seq = ctx->submitted;
 		ctx->last_refs = ctx->pic.ref_mask | ctx->pic.kept_mask |
 				 UINT64_C(1) << target->capture_index;
@@ -767,6 +777,15 @@ void v4l2r_picture_flush_held(struct v4l2r_context *ctx)
 	pthread_mutex_unlock(&ctx->mutex);
 }
 
+/* For vaQuerySurfaceError(), until the kernel has the surface's picture. */
+static void not_decoded(struct v4l2r_context *ctx, struct v4l2r_surface *surface)
+{
+	pthread_mutex_lock(&ctx->mutex);
+	surface->failed = true;
+	surface->error = VADecodeSliceMissing;
+	pthread_mutex_unlock(&ctx->mutex);
+}
+
 /*
  * A picture that fails in this driver is a loss that the kernel does not see.
  * The VP9 and AV1 frames after it are coded with what it would have left behind:
@@ -790,6 +809,7 @@ void v4l2r_picture_lost(struct v4l2r_context *ctx, struct v4l2r_surface *surface
 
 	if (!surface || (surface->ctx && surface->ctx != ctx))
 		return;
+	not_decoded(ctx, surface);
 
 	if (surface->ctx && surface->capture_index >= 0) {
 		int index = surface->capture_index;
@@ -812,6 +832,7 @@ VAStatus v4l2r_decode_lost(struct v4l2r_context *ctx)
 {
 	VAStatus status;
 
+	not_decoded(ctx, ctx->pic.target);
 	status = v4l2r_decode_failing(ctx) ? VA_STATUS_ERROR_DECODING_ERROR :
 		 v4l2r_context_bind_surface(ctx, ctx->pic.target);
 	v4l2r_picture_lost(ctx, ctx->pic.target);
@@ -825,12 +846,16 @@ VAStatus v4l2r_decode(struct v4l2r_context *ctx,
 {
 	VAStatus status;
 
+	if (first_slice)
+		not_decoded(ctx, ctx->pic.target);
 	status = decode_frame(ctx, controls, count, first_slice, last_slice);
 	if (status == VA_STATUS_SUCCESS) {
 		ctx->picture_lost = false;
 		ctx->failures = 0;
 	} else {
 		ctx->failures++;
+		/* a later slice's too, whose first has cleared the mark */
+		not_decoded(ctx, ctx->pic.target);
 		v4l2r_picture_lost(ctx, ctx->pic.target);
 	}
 

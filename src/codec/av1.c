@@ -815,11 +815,15 @@ static void av1_grain_run(struct v4l2r_context *ctx,
 	uint64_t t0 = v4l2r_now_ns(), t[7];
 	const char *how = "grain";
 	static bool warned;
-	bool cached;
+	bool cached, late;
 
 	/* What dst holds now is replaced: write first what is read from it. */
 	av1_grain_release(ctx, dst);
 	t[0] = v4l2r_now_ns();
+
+	/* and is no picture until it is written */
+	dst->failed = true;
+	dst->error = VADecodeSliceMissing;
 
 	if (!src || src->ctx != ctx ||
 	    (src->capture_index < 0 && !src->let_go) || !ctx->streaming) {
@@ -830,8 +834,8 @@ static void av1_grain_run(struct v4l2r_context *ctx,
 	}
 
 	/* a buffer is let go once its decode is done */
-	if (src->capture_index >= 0)
-		v4l2r_sync_capture(ctx, src->capture_index);
+	late = src->capture_index >= 0 &&
+	       v4l2r_sync_capture(ctx, src->capture_index) != VA_STATUS_SUCCESS;
 	t[1] = v4l2r_now_ns();
 
 	/* The display picture gets a CAPTURE buffer of this context, like a
@@ -908,6 +912,11 @@ static void av1_grain_run(struct v4l2r_context *ctx,
 	v4l2r_surface_cpu_end(ctx->drv, src, DMA_BUF_SYNC_READ);
 	t[6] = v4l2r_now_ns();
 
+	/* the source's error is its own; still named if that is not done yet */
+	if (!late) {
+		dst->failed = src->failed;
+		dst->error = src->error;
+	}
 	dst->status = VASurfaceReady;
 
 	/* Where the time goes: the runs this one did first (others), the wait
@@ -1219,6 +1228,21 @@ static VAStatus av1_submit_pending(struct v4l2r_context *ctx, uint8_t refresh)
 	return status;
 }
 
+/* The same of one held back: its vaEndPicture() has told a success. */
+static VAStatus av1_submit_held(struct v4l2r_context *ctx, uint8_t refresh)
+{
+	struct av1_context *codec = ctx->codec_priv;
+	const struct v4l2r_surface *shown = codec->pend_grain ?
+		codec->pend_job.dst : codec->pend_pic.target;
+	VAStatus status = av1_submit_pending(ctx, refresh);
+
+	if (status != VA_STATUS_SUCCESS)
+		v4l2r_log("av1: the picture of surface 0x%08x failed after its "
+			  "vaEndPicture(): not decoded\n", shown->id);
+
+	return status;
+}
+
 static VAStatus av1_flush(struct v4l2r_context *ctx,
 			  struct v4l2r_surface *target)
 {
@@ -1229,7 +1253,7 @@ static VAStatus av1_flush(struct v4l2r_context *ctx,
 	if (codec->pend_valid &&
 	    (!target || codec->pend_pic.target == target ||
 	     (codec->pend_grain && codec->pend_job.dst == target)))
-		status = av1_submit_pending(ctx, codec->pend_fallback);
+		status = av1_submit_held(ctx, codec->pend_fallback);
 
 	av1_grain_flush(ctx, target);
 
@@ -1251,7 +1275,7 @@ static VAStatus av1_render_buffer(struct v4l2r_context *ctx,
 		 * could be recovered from this frame's DPB; submit it now. Its
 		 * failure is not this frame's (v4l2r_picture_lost()). */
 		if (codec->pend_valid)
-			av1_submit_pending(ctx, av1_pending_refresh(codec));
+			av1_submit_held(ctx, av1_pending_refresh(codec));
 		av1_fill_sequence(codec);
 		av1_fill_frame(ctx);
 		if (codec->has_film_grain)
@@ -1280,7 +1304,7 @@ static VAStatus av1_end_picture(struct v4l2r_context *ctx)
 	 * parameters arrived; if one is somehow still held, flush it first so
 	 * frames reach the decoder in order. */
 	if (codec->pend_valid)
-		av1_submit_pending(ctx, codec->pend_fallback);
+		av1_submit_held(ctx, codec->pend_fallback);
 
 	/* Copy this frame's assembled state into the held slot instead of
 	 * submitting it: refresh_frame_flags is only known once the next

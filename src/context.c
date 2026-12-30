@@ -1583,6 +1583,7 @@ VAStatus v4l2r_BeginPicture(VADriverContextP va_ctx, VAContextID context_id,
 	}
 
 	if (ctx->vpp) {
+		surface->failed = false;
 		status = vpp_ctx_begin_picture(ctx, surface);
 		goto done;
 	}

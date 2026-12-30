@@ -454,6 +454,7 @@ VAStatus v4l2r_PutImage(VADriverContextP va_ctx, VASurfaceID surface_id,
 	}
 
 	v4l2r_surface_cpu_end(drv, surface, DMA_BUF_SYNC_WRITE);
+	surface->failed = false;
 
 	return VA_STATUS_SUCCESS;
 }

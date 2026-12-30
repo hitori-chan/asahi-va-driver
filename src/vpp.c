@@ -729,6 +729,9 @@ VAStatus vpp_ctx_end_picture(struct v4l2r_context *ctx)
 
 	v4l2r_surface_device_wrote(ctx->drv, dst);
 	status = vpp_run(vpp, src, dst);
+	/* the source's error is its own */
+	dst->failed = src->failed;
+	dst->error = src->error;
 
 done:
 	if (status != VA_STATUS_SUCCESS) {

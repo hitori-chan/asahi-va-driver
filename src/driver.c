@@ -872,6 +872,7 @@ VAStatus V4L2R_DRIVER_INIT(VADriverContextP va_ctx)
 	vtable->vaSyncSurface = v4l2r_SyncSurface;
 	vtable->vaQuerySurfaceAttributes = v4l2r_QuerySurfaceAttributes;
 	vtable->vaQuerySurfaceStatus = v4l2r_QuerySurfaceStatus;
+	vtable->vaQuerySurfaceError = v4l2r_QuerySurfaceError;
 	vtable->vaPutSurface = v4l2r_PutSurface;
 	vtable->vaLockSurface = v4l2r_LockSurface;
 	vtable->vaUnlockSurface = v4l2r_UnlockSurface;
