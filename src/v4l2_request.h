@@ -553,6 +553,9 @@ VAStatus v4l2r_decode(struct v4l2r_context *ctx,
 		      struct v4l2_ext_control *controls, unsigned int count,
 		      bool first_slice, bool last_slice);
 
+/* No slice comes any more of a picture that failed: its CAPTURE buffer back. */
+void v4l2r_picture_flush_held(struct v4l2r_context *ctx);
+
 /* A picture into the surface (or NULL) failed before the kernel had it. */
 void v4l2r_picture_lost(struct v4l2r_context *ctx,
 			struct v4l2r_surface *surface);

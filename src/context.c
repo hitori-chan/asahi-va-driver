@@ -1661,8 +1661,11 @@ VAStatus v4l2r_EndPicture(VADriverContextP va_ctx, VAContextID context_id)
 
 	status = ctx->vpp ? vpp_ctx_end_picture(ctx) :
 		 ctx->codec->end_picture(ctx);
-	if (status != VA_STATUS_SUCCESS)
+	if (status != VA_STATUS_SUCCESS) {
 		picture_fail(ctx, ctx->pic.target);
+		if (ctx->codec)
+			v4l2r_picture_flush_held(ctx);
+	}
 
 	ctx->in_picture = false;
 	ctx->pic.output = NULL;

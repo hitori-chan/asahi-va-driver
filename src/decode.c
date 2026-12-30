@@ -737,6 +737,37 @@ static VAStatus decode_frame(struct v4l2r_context *ctx,
 }
 
 /*
+ * A picture may fail with slices of it queued: the kernel holds its CAPTURE
+ * buffer, the first in the queue, for those still to come, and gives it back
+ * at the next picture. Until then a wait for the surface takes its two seconds
+ * and fails, and so does the next picture if it is decoded into that surface.
+ * The slices are waited for: a flush would make one still queued the last, and
+ * have a part of a picture decoded.
+ */
+void v4l2r_picture_flush_held(struct v4l2r_context *ctx)
+{
+	struct v4l2_decoder_cmd flush = { .cmd = V4L2_DEC_CMD_FLUSH };
+	const struct v4l2r_surface *target = ctx->pic.target;
+	int ret;
+
+	if (!target || target->ctx != ctx || target->capture_index < 0 ||
+	    !(ctx->output_capabilities & V4L2_BUF_CAP_SUPPORTS_M2M_HOLD_CAPTURE_BUF))
+		return;
+
+	pthread_mutex_lock(&ctx->mutex);
+	if (ctx->queued_capture & UINT64_C(1) << target->capture_index) {
+		ret = wait_output_idle(ctx);
+		if (!ret &&
+		    v4l2r_ioctl(ctx->video_fd, VIDIOC_DECODER_CMD, &flush) < 0)
+			ret = -errno;
+		if (ret < 0)
+			v4l2r_log("a held CAPTURE buffer stays in the queue: %s\n",
+				  strerror(-ret));
+	}
+	pthread_mutex_unlock(&ctx->mutex);
+}
+
+/*
  * A picture that fails in this driver is a loss that the kernel does not see.
  * The VP9 and AV1 frames after it are coded with what it would have left behind:
  * they are parsed wrong, and the decoder may stop for two seconds, every
