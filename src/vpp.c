@@ -471,17 +471,24 @@ static struct vpp_fitted vpp_fit_target(int16_t *start, uint16_t *size,
  * client's.
  *
  * Mirrored or turned, a side of the source may come out back to front: its end
- * is then at the target's start, which is always written, and its start at the
- * target's end. A copy starts a line back where the target took one after its
- * end, a line on where the target lost its last. The line past a decoder's
- * region would be the first one the client sees, and is not taken.
+ * is then at the target's start and its start at the target's end. A copy
+ * starts a line back where the target took one after its end, a line on where
+ * the target lost its last. The line past a decoder's region then comes out
+ * on the target's first line. Where the target took that line before an odd
+ * start it is outside the client's region, though inside its surface, and the
+ * line is taken: the copy stays in its place, each line of the region the one
+ * asked for, and the line before it shows the decoder's padding. Where the
+ * first line is in the client's region it is not taken.
  */
 static bool vpp_source_past(uint32_t have, uint32_t backing, bool decoders,
 			    bool back, const struct vpp_fitted *to,
 			    uint32_t length)
 {
+	/* the line of the target that the window's last one comes out on */
+	int spare = back ? to->before : to->after;
+
 	return have < backing &&
-	       (!decoders || (!back && to->after > 0 && length == to->size));
+	       (!decoders || (spare > 0 && length == to->size));
 }
 
 static void vpp_fit_source(int16_t *start, uint16_t *size, uint32_t own,
