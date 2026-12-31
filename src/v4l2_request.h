@@ -175,6 +175,9 @@ struct v4l2r_surface {
 	} va;
 	int capture_index;		/* CAPTURE buffer index, -1 if unbound */
 	bool let_go;			/* decoded, its buffer another's since */
+	/* Its picture was lost, none decoded since: a buffer that could not go
+	 * holds the one before, which is no reference (surface_lost()). */
+	bool lost;
 	VASurfaceStatus status;
 	/* Its picture was not decoded, or in error: vaQuerySurfaceError() names
 	 * it, up to the next one written here. Set under the context's mutex

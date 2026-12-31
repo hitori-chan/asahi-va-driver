@@ -54,6 +54,10 @@ uint64_t v4l2r_surface_timestamp(struct v4l2r_context *ctx, VASurfaceID id)
 		return 0;
 	}
 
+	/* nor is the picture before a lost one, in a buffer that had to stay */
+	if (surface->lost)
+		return 0;
+
 	/* Remember that the frame currently being assembled references this
 	 * CAPTURE buffer, so its reuse can be gated on that frame completing. */
 	if (ctx->in_picture && surface->capture_index < V4L2R_MAX_CAPTURE_BUFFERS)
@@ -675,6 +679,7 @@ static VAStatus queue_decode(struct v4l2r_context *ctx,
 		}
 
 		target->failed = false;
+		target->lost = false;
 		ctx->captures[target->capture_index].decode_seq = ctx->submitted;
 		ctx->last_refs = ctx->pic.ref_mask | ctx->pic.kept_mask |
 				 UINT64_C(1) << target->capture_index;
@@ -805,7 +810,9 @@ static void not_decoded(struct v4l2r_context *ctx, struct v4l2r_surface *surface
  * CAPTURE buffer, whose timestamp names an older picture: the kernel then
  * refuses the AV1 frames that need this one, as after a loss of its own. An
  * older decode into its memory, and the frames that read that, are waited for,
- * as before a new one: what held them up fails the picture as well.
+ * as before a new one: what held them up fails the picture as well. Where the
+ * wait runs out the buffer stays for them, and the surface names it no more
+ * (v4l2r_surface_timestamp()), up to the next picture decoded into it.
  */
 static void surface_lost(struct v4l2r_context *ctx, struct v4l2r_surface *surface)
 {
@@ -816,6 +823,7 @@ static void surface_lost(struct v4l2r_context *ctx, struct v4l2r_surface *surfac
 	if (surface->ctx && surface->capture_index >= 0) {
 		int index = surface->capture_index;
 
+		surface->lost = true;
 		/* its older decode, which makes it ready itself */
 		if (v4l2r_sync_capture(ctx, index) != VA_STATUS_SUCCESS)
 			return;
