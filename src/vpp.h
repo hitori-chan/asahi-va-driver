@@ -36,6 +36,7 @@ struct vpp_fmt {
 
 struct vpp_config {
 	VARectangle region;
+	bool whole; /* no region given: the full surface */
 
 	/* a change in any of these forces a reconfiguration */
 	struct v4l2_format format;

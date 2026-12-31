@@ -30,6 +30,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#include <linux/dma-buf.h>
 #include <linux/videodev2.h>
 
 #include "v4l2_request.h"
@@ -343,7 +344,6 @@ VAStatus vpp_ctx_render_buffer(struct v4l2r_context *ctx,
 			       struct v4l2r_buffer *buf)
 {
 	struct vpp_ctx *vpp = ctx->vpp;
-	struct v4l2r_surface *target = ctx->pic.target;
 	const VAProcPipelineParameterBuffer *params;
 	struct v4l2r_surface *surface;
 
@@ -364,21 +364,16 @@ VAStatus vpp_ctx_render_buffer(struct v4l2r_context *ctx,
 	if (!surface)
 		return VA_STATUS_ERROR_INVALID_SURFACE;
 
-	/* The region pointers are only valid during this call; keep copies
-	 * (defaulted to the full surfaces) for vaEndPicture(). */
+	/* The region pointers are only valid during this call; keep copies for
+	 * vaEndPicture(). Without one it is the full surface, which may have no
+	 * memory yet: vaEndPicture() sees to it. */
 	vpp->src_surface = surface;
+	vpp->src.whole = !params->surface_region;
 	if (params->surface_region)
 		vpp->src.region = *params->surface_region;
-	else
-		vpp->src.region = (VARectangle) {
-			0, 0, surface->width, surface->height,
-		};
+	vpp->dst.whole = !params->output_region;
 	if (params->output_region)
 		vpp->dst.region = *params->output_region;
-	else
-		vpp->dst.region = (VARectangle) {
-			0, 0, target->width, target->height,
-		};
 	vpp->rotation = params->rotation_state;
 	vpp->mirror = params->mirror_state;
 
@@ -394,6 +389,21 @@ VAStatus vpp_ctx_render_buffer(struct v4l2r_context *ctx,
 	return VA_STATUS_SUCCESS;
 }
 
+/*
+ * The full surface, once it has its memory: the size the client gave it, not
+ * its memory's, which has the decoder's padding. A picture smaller than the
+ * surface can have the smaller memory.
+ */
+static VARectangle vpp_full_region(const struct v4l2r_surface *surface)
+{
+	return (VARectangle) {
+		.width = surface->va.width < surface->width ?
+			 surface->va.width : surface->width,
+		.height = surface->va.height < surface->height ?
+			  surface->va.height : surface->height,
+	};
+}
+
 static bool vpp_region_valid(const VARectangle *region,
 			     uint32_t width, uint32_t height)
 {
@@ -402,6 +412,98 @@ static bool vpp_region_valid(const VARectangle *region,
 	       region->height >= VPP_MIN_DIM &&
 	       (uint32_t)region->x + region->width <= width &&
 	       (uint32_t)region->y + region->height <= height;
+}
+
+/* An edge that is odd, the surface's own, and has a line of padding after it. */
+static bool vpp_edge_padded(uint32_t edge, uint32_t client, uint32_t backing)
+{
+	return (edge & 1) && edge >= client && edge < backing;
+}
+
+/* One side of a region on the chroma's grid: its start a line back when odd, as
+ * the converter has it, its end a line on or back. */
+static void vpp_fit_side(int16_t *start, uint16_t *size, bool on)
+{
+	uint32_t edge = ((uint32_t)*start + *size + on) & ~1u;
+
+	*start &= ~1;
+	*size = edge - *start;
+}
+
+/*
+ * The converter's windows are on the chroma's grid and round down: an odd size
+ * would lose its last column or row, and between an odd and an even one a copy
+ * would be a scale. So the target's odd edge takes a line of the padding where
+ * it is the surface's own. Inside the surface the next line is the client's
+ * picture: there the last one is not written. The source is only read: its odd
+ * edge takes the next line, unless the target's lost its last.
+ */
+static void vpp_fit_regions(struct vpp_ctx *vpp,
+			    const struct v4l2r_surface *src,
+			    const struct v4l2r_surface *dst)
+{
+	VARectangle *in = &vpp->src.region, *out = &vpp->dst.region;
+	uint32_t right = out->x + out->width, bottom = out->y + out->height;
+	/* false where the target's last column or row is not written */
+	bool column = !(right & 1) ||
+		      vpp_edge_padded(right, dst->va.width, dst->width);
+	bool row = !(bottom & 1) ||
+		   vpp_edge_padded(bottom, dst->va.height, dst->height);
+
+	vpp_fit_side(&out->x, &out->width, column);
+	vpp_fit_side(&out->y, &out->height, row);
+
+	if (vpp->rotation == VA_ROTATION_90 ||
+	    vpp->rotation == VA_ROTATION_270) {
+		bool turned = column;
+
+		column = row;
+		row = turned;
+	}
+	vpp_fit_side(&in->x, &in->width,
+		     column && (uint32_t)in->x + in->width < src->width);
+	vpp_fit_side(&in->y, &in->height,
+		     row && (uint32_t)in->y + in->height < src->height);
+}
+
+/*
+ * The padding the source's window takes of an odd size: the last column and row
+ * again where the client wrote the picture (vaPutImage(), a derived image), who
+ * knows of none. The chroma's samples span it already. A decoder's buffer is
+ * left alone: it has its own there, and pictures may still refer to it.
+ */
+static void vpp_pad_source(struct v4l2r_driver *drv,
+			   struct v4l2r_surface *src,
+			   const VARectangle *window)
+{
+	unsigned int sample = src->info->va_fourcc == VA_FOURCC_P010 ? 2 : 1;
+	VARectangle full = vpp_full_region(src);
+	uint32_t width = full.width, height = full.height;
+	bool column = (uint32_t)window->x + window->width > width;
+	bool row = (uint32_t)window->y + window->height > height;
+	uint8_t *line;
+	bool decoders;
+
+	pthread_mutex_lock(&drv->mutex);
+	decoders = src->capture_index >= 0;
+	pthread_mutex_unlock(&drv->mutex);
+
+	if (decoders || !(column || row) || !src->info->linear ||
+	    v4l2r_surface_prepare(drv, src, true) != VA_STATUS_SUCCESS)
+		return;
+
+	v4l2r_surface_cpu_begin(drv, src, DMA_BUF_SYNC_RW);
+	line = src->map[0];
+	if (column)
+		for (uint32_t y = 0; y < height; y++)
+			memcpy(line + (size_t)y * src->pitch + width * sample,
+			       line + (size_t)y * src->pitch +
+			       (width - 1) * sample, sample);
+	if (row) {
+		line += (size_t)height * src->pitch;
+		memcpy(line, line - src->pitch, (width + column) * sample);
+	}
+	v4l2r_surface_cpu_end(drv, src, DMA_BUF_SYNC_RW);
 }
 
 /*
@@ -695,6 +797,11 @@ VAStatus vpp_ctx_end_picture(struct v4l2r_context *ctx)
 	if (dst->nb_planes != 1)
 		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
 
+	if (vpp->src.whole)
+		vpp->src.region = vpp_full_region(src);
+	if (vpp->dst.whole)
+		vpp->dst.region = vpp_full_region(dst);
+
 	/* The source region is in pre-rotation coordinates (the converter
 	 * crops the source), the output region in destination coordinates
 	 * (it composes into the destination) - both as VA-API defines them. */
@@ -703,6 +810,8 @@ VAStatus vpp_ctx_end_picture(struct v4l2r_context *ctx)
 	    !vpp_region_valid(&vpp->dst.region, dst->width,
 			      dst->height))
 		return VA_STATUS_ERROR_INVALID_PARAMETER;
+	vpp_fit_regions(vpp, src, dst);
+	vpp_pad_source(ctx->drv, src, &vpp->src.region);
 
 	pthread_mutex_lock(&ctx->mutex);
 
