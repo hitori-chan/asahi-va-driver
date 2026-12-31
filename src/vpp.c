@@ -469,16 +469,23 @@ static struct vpp_fitted vpp_fit_target(int16_t *start, uint16_t *size,
  * sees it; scaled, it would be the picture's last ones, so the picture's last
  * one is left out. What the client names past its surface's own size is the
  * client's.
+ *
+ * Mirrored or turned, a side of the source may come out back to front: its end
+ * is then at the target's start, which is always written, and its start at the
+ * target's end. A copy starts a line back where the target took one after its
+ * end, a line on where the target lost its last. The line past a decoder's
+ * region would be the first one the client sees, and is not taken.
  */
 static bool vpp_source_past(uint32_t have, uint32_t backing, bool decoders,
-			    const struct vpp_fitted *to, uint32_t length)
+			    bool back, const struct vpp_fitted *to,
+			    uint32_t length)
 {
 	return have < backing &&
-	       (!decoders || (to->after > 0 && length == to->size));
+	       (!decoders || (!back && to->after > 0 && length == to->size));
 }
 
 static void vpp_fit_source(int16_t *start, uint16_t *size, uint32_t own,
-			   uint32_t backing, bool decoders,
+			   uint32_t backing, bool decoders, bool back,
 			   const struct vpp_fitted *to)
 {
 	uint32_t edge = (uint32_t)*start + *size;
@@ -486,11 +493,11 @@ static void vpp_fit_source(int16_t *start, uint16_t *size, uint32_t own,
 	bool on;
 
 	if (*size == to->given) {
-		int first = *start - to->before;
+		int first = *start - (back ? to->after : to->before);
 		uint32_t at = first < 0 ? 0 : (uint32_t)first & ~1u;
 
 		if (at + to->size <= have + vpp_source_past(have, backing,
-							    decoders, to,
+							    decoders, back, to,
 							    to->size)) {
 			*start = at;
 			*size = to->size;
@@ -499,8 +506,8 @@ static void vpp_fit_source(int16_t *start, uint16_t *size, uint32_t own,
 	}
 
 	*start &= ~1;
-	on = (edge & 1) && to->after >= 0 &&
-	     edge < have + vpp_source_past(have, backing, decoders, to,
+	on = (edge & 1) && (back || to->after >= 0) &&
+	     edge < have + vpp_source_past(have, backing, decoders, back, to,
 					   edge + 1 - *start);
 	*size = ((edge + on) & ~1u) - *start;
 }
@@ -514,6 +521,20 @@ static void vpp_fit_regions(struct vpp_ctx *vpp,
 	/* a quarter turn: the source's columns are the target's rows */
 	bool turned = vpp->rotation == VA_ROTATION_90 ||
 		      vpp->rotation == VA_ROTATION_270;
+	bool mirror_x = vpp->mirror & VA_MIRROR_HORIZONTAL;
+	bool mirror_y = vpp->mirror & VA_MIRROR_VERTICAL;
+	/*
+	 * VA-API turns clockwise, then mirrors: a turn of 180 or 270 degrees
+	 * has the source's columns back to front, one of 90 or 180 its rows,
+	 * and the mirror along the side of the target they come out on turns
+	 * them over once more.
+	 */
+	bool columns_back = (turned ? mirror_y : mirror_x) ^
+			    (vpp->rotation == VA_ROTATION_180 ||
+			     vpp->rotation == VA_ROTATION_270);
+	bool rows_back = (turned ? mirror_x : mirror_y) ^
+			 (vpp->rotation == VA_ROTATION_90 ||
+			  vpp->rotation == VA_ROTATION_180);
 	struct vpp_fitted across, down;
 
 	across = vpp_fit_target(&out->x, &out->width, dst->va.width,
@@ -522,9 +543,9 @@ static void vpp_fit_regions(struct vpp_ctx *vpp,
 			      dst->height);
 
 	vpp_fit_source(&in->x, &in->width, own.width, src->width, decoders,
-		       turned ? &down : &across);
+		       columns_back, turned ? &down : &across);
 	vpp_fit_source(&in->y, &in->height, own.height, src->height, decoders,
-		       turned ? &across : &down);
+		       rows_back, turned ? &across : &down);
 }
 
 /*
