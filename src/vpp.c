@@ -437,33 +437,63 @@ static void vpp_fit_side(int16_t *start, uint16_t *size, bool on)
  * it is the surface's own. Inside the surface the next line is the client's
  * picture: there the last one is not written. The source is only read: its odd
  * edge takes the next line, unless the target's lost its last.
+ *
+ * A decoder's buffer has there what the decoder left, which is no picture, and
+ * it is not written (vpp_pad_source()). Its odd edge takes the line for a copy
+ * into the target's own padding alone, where no client sees it; scaled, that
+ * line would be the picture's last ones, so its last one is left out.
  */
+static bool vpp_source_takes(const VARectangle *in, bool across,
+			     uint32_t backing, bool decoders, bool padded,
+			     uint32_t target)
+{
+	uint32_t start = across ? in->x : in->y;
+	uint32_t edge = start + (across ? in->width : in->height);
+
+	if (edge >= backing)
+		return false;
+
+	return !decoders ||
+	       (padded && ((edge + 1) & ~1u) - (start & ~1u) == target);
+}
+
 static void vpp_fit_regions(struct vpp_ctx *vpp,
 			    const struct v4l2r_surface *src,
-			    const struct v4l2r_surface *dst)
+			    const struct v4l2r_surface *dst, bool decoders)
 {
 	VARectangle *in = &vpp->src.region, *out = &vpp->dst.region;
 	uint32_t right = out->x + out->width, bottom = out->y + out->height;
+	/* the target's odd edge has a line of its own padding */
+	bool wide = vpp_edge_padded(right, dst->va.width, dst->width);
+	bool tall = vpp_edge_padded(bottom, dst->va.height, dst->height);
 	/* false where the target's last column or row is not written */
-	bool column = !(right & 1) ||
-		      vpp_edge_padded(right, dst->va.width, dst->width);
-	bool row = !(bottom & 1) ||
-		   vpp_edge_padded(bottom, dst->va.height, dst->height);
+	bool column = !(right & 1) || wide;
+	bool row = !(bottom & 1) || tall;
+	uint32_t width, height;
 
 	vpp_fit_side(&out->x, &out->width, column);
 	vpp_fit_side(&out->y, &out->height, row);
+	width = out->width;
+	height = out->height;
 
 	if (vpp->rotation == VA_ROTATION_90 ||
 	    vpp->rotation == VA_ROTATION_270) {
-		bool turned = column;
+		bool turned = column, padded = wide;
+		uint32_t side = width;
 
 		column = row;
 		row = turned;
+		wide = tall;
+		tall = padded;
+		width = height;
+		height = side;
 	}
 	vpp_fit_side(&in->x, &in->width,
-		     column && (uint32_t)in->x + in->width < src->width);
+		     column && vpp_source_takes(in, true, src->width, decoders,
+						wide, width));
 	vpp_fit_side(&in->y, &in->height,
-		     row && (uint32_t)in->y + in->height < src->height);
+		     row && vpp_source_takes(in, false, src->height, decoders,
+					     tall, height));
 }
 
 /*
@@ -474,7 +504,7 @@ static void vpp_fit_regions(struct vpp_ctx *vpp,
  */
 static void vpp_pad_source(struct v4l2r_driver *drv,
 			   struct v4l2r_surface *src,
-			   const VARectangle *window)
+			   const VARectangle *window, bool decoders)
 {
 	unsigned int sample = src->info->va_fourcc == VA_FOURCC_P010 ? 2 : 1;
 	VARectangle full = vpp_full_region(src);
@@ -482,11 +512,6 @@ static void vpp_pad_source(struct v4l2r_driver *drv,
 	bool column = (uint32_t)window->x + window->width > width;
 	bool row = (uint32_t)window->y + window->height > height;
 	uint8_t *line;
-	bool decoders;
-
-	pthread_mutex_lock(&drv->mutex);
-	decoders = src->capture_index >= 0;
-	pthread_mutex_unlock(&drv->mutex);
 
 	if (decoders || !(column || row) || !src->info->linear ||
 	    v4l2r_surface_prepare(drv, src, true) != VA_STATUS_SUCCESS)
@@ -773,6 +798,7 @@ VAStatus vpp_ctx_end_picture(struct v4l2r_context *ctx)
 	struct v4l2r_surface *src = vpp->src_surface;
 	struct v4l2r_surface *dst = ctx->pic.target;
 	VAStatus status;
+	bool decoders;
 
 	if (!vpp->have_params || !dst || !src)
 		return VA_STATUS_ERROR_INVALID_PARAMETER;
@@ -810,8 +836,14 @@ VAStatus vpp_ctx_end_picture(struct v4l2r_context *ctx)
 	    !vpp_region_valid(&vpp->dst.region, dst->width,
 			      dst->height))
 		return VA_STATUS_ERROR_INVALID_PARAMETER;
-	vpp_fit_regions(vpp, src, dst);
-	vpp_pad_source(ctx->drv, src, &vpp->src.region);
+
+	/* the source's padding is a decoder's while it has its buffer */
+	pthread_mutex_lock(&ctx->drv->mutex);
+	decoders = src->capture_index >= 0;
+	pthread_mutex_unlock(&ctx->drv->mutex);
+
+	vpp_fit_regions(vpp, src, dst, decoders);
+	vpp_pad_source(ctx->drv, src, &vpp->src.region, decoders);
 
 	pthread_mutex_lock(&ctx->mutex);
 
