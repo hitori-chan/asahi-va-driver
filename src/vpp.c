@@ -420,41 +420,89 @@ static bool vpp_edge_padded(uint32_t edge, uint32_t client, uint32_t backing)
 	return (edge & 1) && edge >= client && edge < backing;
 }
 
-/* One side of a region on the chroma's grid: its start a line back when odd, as
- * the converter has it, its end a line on or back. */
-static void vpp_fit_side(int16_t *start, uint16_t *size, bool on)
-{
-	uint32_t edge = ((uint32_t)*start + *size + on) & ~1u;
-
-	*start &= ~1;
-	*size = edge - *start;
-}
+/* How a side of the target's region came on the chroma's grid. */
+struct vpp_fitted {
+	uint32_t given, size;	/* its length as the client gave it, and now */
+	int before, after;	/* the lines it took, or the one it lost (-1) */
+};
 
 /*
  * The converter's windows are on the chroma's grid and round down: an odd size
  * would lose its last column or row, and between an odd and an even one a copy
  * would be a scale. So the target's odd edge takes a line of the padding where
  * it is the surface's own. Inside the surface the next line is the client's
- * picture: there the last one is not written. The source is only read: its odd
- * edge takes the next line, unless the target's lost its last.
- *
- * A decoder's buffer has there what the decoder left, which is no picture, and
- * it is not written (vpp_pad_source()). Its odd edge takes the line for a copy
- * into the target's own padding alone, where no client sees it; scaled, that
- * line would be the picture's last ones, so its last one is left out.
+ * picture: there the last one is not written. Its odd start is a line back, as
+ * the converter has it.
  */
-static bool vpp_source_takes(const VARectangle *in, bool across,
-			     uint32_t backing, bool decoders, bool padded,
-			     uint32_t target)
+static struct vpp_fitted vpp_fit_target(int16_t *start, uint16_t *size,
+					uint32_t client, uint32_t backing)
 {
-	uint32_t start = across ? in->x : in->y;
-	uint32_t edge = start + (across ? in->width : in->height);
+	uint32_t edge = (uint32_t)*start + *size;
+	struct vpp_fitted fit = {
+		.given = *size,
+		.before = *start & 1,
+		.after = !(edge & 1) ? 0 :
+			 vpp_edge_padded(edge, client, backing) ? 1 : -1,
+	};
 
-	if (edge >= backing)
-		return false;
+	*start -= fit.before;
+	*size += fit.before + fit.after;
+	fit.size = *size;
 
-	return !decoders ||
-	       (padded && ((edge + 1) & ~1u) - (start & ~1u) == target);
+	return fit;
+}
+
+/*
+ * The source is only read, and its window goes with the target's. A copy stays
+ * one: it has the target's length, and starts a line back where the target
+ * does. Where that start is odd the window is a line off, which the grid cannot
+ * help; fitted by its own edges it was a scale, two lines longer or shorter
+ * than the target's. Scaled, its start is a line back and its odd edge takes
+ * the next line, unless the target's lost its last.
+ *
+ * The lines it may take past its region are the surface's own, the client's
+ * picture, and one after them: the last one again (vpp_pad_source()). Not of a
+ * decoder's buffer, which is not written, and where the client's region alone
+ * says what is picture: a surface as large as the coded frame has more of what
+ * the decoder left. One such line is taken where it goes into the target's own
+ * padding, the last line of a window to the last of one as long, and no client
+ * sees it; scaled, it would be the picture's last ones, so the picture's last
+ * one is left out. What the client names past its surface's own size is the
+ * client's.
+ */
+static bool vpp_source_past(uint32_t have, uint32_t backing, bool decoders,
+			    const struct vpp_fitted *to, uint32_t length)
+{
+	return have < backing &&
+	       (!decoders || (to->after > 0 && length == to->size));
+}
+
+static void vpp_fit_source(int16_t *start, uint16_t *size, uint32_t own,
+			   uint32_t backing, bool decoders,
+			   const struct vpp_fitted *to)
+{
+	uint32_t edge = (uint32_t)*start + *size;
+	uint32_t have = decoders || edge > own ? edge : own;
+	bool on;
+
+	if (*size == to->given) {
+		int first = *start - to->before;
+		uint32_t at = first < 0 ? 0 : (uint32_t)first & ~1u;
+
+		if (at + to->size <= have + vpp_source_past(have, backing,
+							    decoders, to,
+							    to->size)) {
+			*start = at;
+			*size = to->size;
+			return;
+		}
+	}
+
+	*start &= ~1;
+	on = (edge & 1) && to->after >= 0 &&
+	     edge < have + vpp_source_past(have, backing, decoders, to,
+					   edge + 1 - *start);
+	*size = ((edge + on) & ~1u) - *start;
 }
 
 static void vpp_fit_regions(struct vpp_ctx *vpp,
@@ -462,38 +510,21 @@ static void vpp_fit_regions(struct vpp_ctx *vpp,
 			    const struct v4l2r_surface *dst, bool decoders)
 {
 	VARectangle *in = &vpp->src.region, *out = &vpp->dst.region;
-	uint32_t right = out->x + out->width, bottom = out->y + out->height;
-	/* the target's odd edge has a line of its own padding */
-	bool wide = vpp_edge_padded(right, dst->va.width, dst->width);
-	bool tall = vpp_edge_padded(bottom, dst->va.height, dst->height);
-	/* false where the target's last column or row is not written */
-	bool column = !(right & 1) || wide;
-	bool row = !(bottom & 1) || tall;
-	uint32_t width, height;
+	VARectangle own = vpp_full_region(src);
+	/* a quarter turn: the source's columns are the target's rows */
+	bool turned = vpp->rotation == VA_ROTATION_90 ||
+		      vpp->rotation == VA_ROTATION_270;
+	struct vpp_fitted across, down;
 
-	vpp_fit_side(&out->x, &out->width, column);
-	vpp_fit_side(&out->y, &out->height, row);
-	width = out->width;
-	height = out->height;
+	across = vpp_fit_target(&out->x, &out->width, dst->va.width,
+				dst->width);
+	down = vpp_fit_target(&out->y, &out->height, dst->va.height,
+			      dst->height);
 
-	if (vpp->rotation == VA_ROTATION_90 ||
-	    vpp->rotation == VA_ROTATION_270) {
-		bool turned = column, padded = wide;
-		uint32_t side = width;
-
-		column = row;
-		row = turned;
-		wide = tall;
-		tall = padded;
-		width = height;
-		height = side;
-	}
-	vpp_fit_side(&in->x, &in->width,
-		     column && vpp_source_takes(in, true, src->width, decoders,
-						wide, width));
-	vpp_fit_side(&in->y, &in->height,
-		     row && vpp_source_takes(in, false, src->height, decoders,
-					     tall, height));
+	vpp_fit_source(&in->x, &in->width, own.width, src->width, decoders,
+		       turned ? &down : &across);
+	vpp_fit_source(&in->y, &in->height, own.height, src->height, decoders,
+		       turned ? &across : &down);
 }
 
 /*
